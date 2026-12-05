@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'crypto';
 import { createServer, Server } from 'http';
 import { promises as fs } from 'fs';
 import path from 'path';
-import { CalendarAccessEvent, CalendarAccessWindow, calendarAccessWindows } from '../shared/calendarAccess';
+import { CalendarAccessEvent, CalendarAccessWindow, CalendarEventView, calendarAccessWindows } from '../shared/calendarAccess';
 
 interface Client { client_id: string; client_secret: string }
 interface Account { email: string; refreshToken: string }
@@ -65,6 +65,20 @@ export class GoogleCalendarService {
 
   status(): { configured: boolean; accounts: CalendarAccountStatus[] } {
     return { configured: !!this.vault, accounts: [...this.accounts].map(([email, state]) => ({ email, error: state.error, lastSyncedAt: state.lastSyncedAt })) };
+  }
+
+  eventsByAccount(now = Date.now()): { email: string; events: CalendarEventView[] }[] {
+    return [...this.accounts].map(([email, state]) => ({
+      email,
+      events: state.events.flatMap(event => {
+        const window = calendarAccessWindows([event], 'busy')[0];
+        const allDay = !!event.start?.date && !!event.end?.date;
+        const start = window?.start ?? Date.parse(event.start?.dateTime ?? event.start?.date ?? '');
+        const end = window?.end ?? Date.parse(event.end?.dateTime ?? event.end?.date ?? '');
+        return Number.isFinite(start) && Number.isFinite(end) && end > start && end > now
+          ? [{ id: event.id, title: event.summary?.trim() || 'Untitled event', start, end, accessEligible: !!window, allDay }] : [];
+      }).sort((a, b) => a.start - b.start),
+    }));
   }
 
   private async token(body: Record<string, string>): Promise<Record<string, string | number>> {

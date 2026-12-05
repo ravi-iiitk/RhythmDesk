@@ -736,3 +736,42 @@ body {
 .emergency-generation-error { position: fixed; right: 1rem; bottom: 4rem; z-index: 10001; color: #fff; background: #7f1d1d; padding: 0.75rem; border-radius: 6px; }
 .discipline-dismissed-notice { margin: 0.8rem 0; padding: 0.8rem 1rem; border: 1px solid rgba(251,191,36,0.45); border-radius: 8px; background: rgba(251,191,36,0.08); }
 .discipline-dismissed-notice p { color: #fde68a; margin: 0 0 0.5rem; }
+
+/* Important Time */
+.important-page { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 1rem; }
+.important-heading h1, .important-card h2, .important-account h3 { margin: 0; }
+.important-heading p, .important-section-heading p, .important-account-heading p { margin: 0.4rem 0 0; }
+.important-card { padding: 1.25rem; }
+.important-section-heading, .important-account-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
+.important-section-heading h2 { font-size: 1.2rem; }
+.important-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.important-form { display: grid; grid-template-columns: 1fr 1.2fr 1.2fr auto; gap: 0.75rem; align-items: end; margin-top: 1rem; }
+.important-form label { display: grid; gap: 0.4rem; color: var(--text-secondary); font-size: 0.875rem; }
+.important-client { margin-top: 1rem; padding: 0.75rem; border-radius: 6px; background: var(--bg-secondary); display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; color: var(--text-secondary); }
+.important-account { --account-accent: #60a5fa; --account-tint: rgba(59,130,246,.16); margin-top: 1rem; padding: 0 0 0.85rem; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; }
+.important-account-color-1 { --account-accent: #c4b5fd; --account-tint: rgba(139,92,246,.19); }
+.important-account-color-2 { --account-accent: #5eead4; --account-tint: rgba(20,184,166,.16); }
+.important-account-color-3 { --account-accent: #fcd34d; --account-tint: rgba(245,158,11,.15); }
+.important-account-color-4 { --account-accent: #f9a8d4; --account-tint: rgba(236,72,153,.16); }
+.important-account-color-5 { --account-accent: #a3e635; --account-tint: rgba(132,204,22,.13); }
+.important-account-heading { padding: 0.85rem 1rem; background: var(--account-tint); border-left: 4px solid var(--account-accent); }
+.important-account-heading h3 { color: var(--account-accent); }
+.important-account-heading .text-muted { color: #cbd5e1; }
+.important-account > .important-empty { padding: 0 1rem; }
+.important-events { margin: 0.75rem 1rem 0; border-top: 0; display: grid; gap: 0.5rem; }
+.important-events .important-row { padding: 0.75rem; background: rgba(15, 23, 42, 0.48); border: 1px solid var(--border-color); border-radius: 6px; }
+.important-account h3 { font-size: 1rem; overflow-wrap: anywhere; }
+.important-list { margin-top: 0.75rem; border-top: 1px solid var(--border-color); }
+.important-row { padding: 0.75rem 0; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.important-row > div { display: grid; gap: 0.25rem; min-width: 0; overflow-wrap: anywhere; }
+.important-row > div span, .important-footnote, .important-empty { color: var(--text-secondary); font-size: 0.875rem; }
+.important-empty { margin: 1rem 0 0; }
+.important-badge { border-radius: 999px; padding: 0.2rem 0.6rem; background: rgba(59, 130, 246, 0.15); color: #93c5fd; font-size: 0.8rem; }
+.important-error, .important-alert { color: #fca5a5; }
+.important-alert { background: rgba(239, 68, 68, 0.12); padding: 0.75rem; border-radius: 6px; }
+.important-footnote { margin: 1rem 0 0; }
+.important-dialog-backdrop { position: fixed; inset: 0; z-index: 9000; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; padding: 1rem; }
+.important-dialog { width: min(620px, 100%); max-height: 90vh; overflow: auto; }
+.important-dialog p { margin: 0.75rem 0 1rem; }
+@media (max-width: 900px) { .important-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 550px) { .important-form { grid-template-columns: 1fr; } }

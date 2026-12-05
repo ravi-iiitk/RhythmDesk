@@ -1,0 +1,15 @@
+const assert = require('node:assert/strict');
+const { signRemoteRequest, RemoteRequestVerifier } = require('../dist/main/main/remoteAuthentication');
+const secret = Buffer.alloc(32, 7);
+const instance = 'cd'.repeat(16);
+const request = { instance, method: 'POST', path: '/v1/action', timestamp: 100000, nonce: 'ab'.repeat(16), body: '{"action":"pause"}' };
+const signature = signRemoteRequest(secret, request);
+const verifier = new RemoteRequestVerifier(secret, instance);
+assert.equal(verifier.verify({ ...request, body: '{"action":"skip"}', signature }, 100000), false);
+assert.equal(verifier.verify({ ...request, signature }, 100000), true);
+assert.equal(verifier.verify({ ...request, signature }, 100000), false, 'replay is rejected');
+assert.equal(new RemoteRequestVerifier(secret, instance).verify({ ...request, signature }, 160001), false, 'expired requests are rejected');
+assert.equal(new RemoteRequestVerifier(Buffer.alloc(32, 8), instance).verify({ ...request, signature }, 100000), false, 'wrong devices are rejected');
+assert.equal(new RemoteRequestVerifier(secret, 'ef'.repeat(16)).verify({ ...request, signature }, 100000), false, 'requests from a previous server instance are rejected');
+assert.throws(() => new RemoteRequestVerifier(Buffer.alloc(16), instance));
+console.log('Remote authentication primitive rejects tampering, replay, expiry and invalid keys.');

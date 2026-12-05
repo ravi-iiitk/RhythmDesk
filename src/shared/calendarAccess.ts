@@ -7,8 +7,8 @@ export interface CalendarAccessEvent {
   hangoutLink?: string;
   conferenceData?: { entryPoints?: Array<{ entryPointType?: string; uri?: string }> };
   attendees?: Array<{ self?: boolean; responseStatus?: string }>;
-  start?: { dateTime?: string };
-  end?: { dateTime?: string };
+  start?: { dateTime?: string; date?: string };
+  end?: { dateTime?: string; date?: string };
 }
 
 export type CalendarAccessPolicy = 'busy' | 'video' | 'matching-title';
@@ -24,6 +24,15 @@ export interface PlannedAccess {
   reason: 'Interview' | 'Important Call' | 'Timed Assignment';
   start: number;
   end: number;
+}
+
+export interface CalendarEventView {
+  id: string;
+  title: string;
+  start: number;
+  end: number;
+  accessEligible: boolean;
+  allDay: boolean;
 }
 
 /** Combine user-planned and calendar windows so overlaps never briefly relock. */

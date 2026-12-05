@@ -23,6 +23,8 @@ import { clearPauseReminderFlag, isPauseReminderShowing } from './pauseReminderS
 import { importantInterruption } from '../core/importantInterruption';
 import { googleCalendar } from './googleCalendar';
 import { plannedAccess } from '../core/plannedAccess';
+import { RemoteHost } from './remoteHost';
+import { remoteTimerActions } from './remoteTimerActions';
 import type { PlannedAccess } from '../shared/calendarAccess';
 import { EMERGENCY_QUESTION_COUNT, EMERGENCY_TIME_LIMIT_MS, EmergencyMathQuestion, generateEmergencyQuestions } from '../shared/emergencyMath';
 import {
@@ -44,6 +46,16 @@ import {
 export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resolve()): void {
   const timerEngine = getTimerEngine();
   const challenges = new Map<number, { questions: EmergencyMathQuestion[]; index: number; expiresAt: number }>();
+  const remoteHost = new RemoteHost(app.getPath('userData'), remoteTimerActions(timerEngine, () => getRestBlockService().isDisciplineActive(), { pause: () => pauseTimer(), resume: () => resumeTimer() }, () => importantInterruption.get()?.endsAt ?? null));
+  const ensureRemoteSettings = (senderId: number) => {
+    if (getMainWindow()?.webContents.id !== senderId || isFocusLockdownActive() || getRestBlockService().isStrictDisciplineActive() || (getOverlayWindow()?.isVisible() && isOverlayStrict())) throw new Error('Open laptop pairing from Settings outside a strict session.');
+  };
+  ipcMain.handle('remote:addresses', event => { ensureRemoteSettings(event.sender.id); return RemoteHost.addresses(); });
+  ipcMain.handle('remote:status', event => { ensureRemoteSettings(event.sender.id); return remoteHost.status(); });
+  ipcMain.handle('remote:start', async (event, host: unknown) => { ensureRemoteSettings(event.sender.id); if (typeof host !== 'string') throw new Error('Invalid network address.'); await remoteHost.start(host); return remoteHost.status(); });
+  ipcMain.handle('remote:invite', event => { ensureRemoteSettings(event.sender.id); return remoteHost.invite(); });
+  ipcMain.handle('remote:revoke', async (event, id: unknown) => { ensureRemoteSettings(event.sender.id); if (typeof id !== 'string') throw new Error('Invalid phone.'); await remoteHost.revoke(id); return remoteHost.status(); });
+  ipcMain.handle('remote:stop', async event => { ensureRemoteSettings(event.sender.id); await remoteHost.stop(); return remoteHost.status(); });
   const challengeSenders = new Set<number>();
 
   ipcMain.handle('emergency:begin-challenge', (event, previous: unknown) => {
@@ -83,6 +95,7 @@ export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resol
   ipcMain.handle('planned-access:prompted', (_event, date: string) => { if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid date.'); plannedAccess.markPrompted(date); });
 
   ipcMain.handle('google-calendar:status', async () => { await calendarReady; return googleCalendar.status(); });
+  ipcMain.handle('google-calendar:events', async () => { await calendarReady; return googleCalendar.eventsByAccount(); });
   ipcMain.handle('google-calendar:choose-client', async () => {
     await calendarReady;
     const result = await dialog.showOpenDialog({ title: 'Choose Google Desktop OAuth client', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] });
@@ -219,7 +232,7 @@ export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resol
   });
 
   // Timer control handlers
-  ipcMain.handle(IPC_CHANNELS.PAUSE, () => {
+  const pauseTimer = () => {
     if (getRestBlockService().isDisciplineActive()) return false;
     const state = timerEngine.getState();
     timerEngine.pause();
@@ -236,9 +249,10 @@ export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resol
       && !isBreakOrTransitionPhase(state.currentPhase, currentFlowStep)) {
       closeOverlay();
     }
-  });
+  };
+  ipcMain.handle(IPC_CHANNELS.PAUSE, pauseTimer);
 
-  ipcMain.handle(IPC_CHANNELS.RESUME, () => {
+  const resumeTimer = () => {
     if (getRestBlockService().isDisciplineActive()) return false;
     const preResumeState = timerEngine.getState();
     const pausedForMs = preResumeState.pausedAt ? Date.now() - preResumeState.pausedAt : undefined;
@@ -278,7 +292,8 @@ export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resol
     }
     // Always clear pause reminder flag on resume to prevent stale overlays
     clearPauseReminderFlag();
-  });
+  };
+  ipcMain.handle(IPC_CHANNELS.RESUME, resumeTimer);
 
   ipcMain.handle(IPC_CHANNELS.PAUSE_FOR_DURATION, (_event, minutes: number) => {
     if (getRestBlockService().isDisciplineActive()) return false;

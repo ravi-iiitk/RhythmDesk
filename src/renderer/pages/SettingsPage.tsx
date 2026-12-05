@@ -5,6 +5,7 @@
 
 import { useEffect, useState } from 'react';
 import { GeneralSettings, DEFAULT_GENERAL_SETTINGS, POSTPONE_DURATION_PRESETS, DEFAULT_EXTEND_DURATION_OPTIONS, normalizePostponeDurationOptions } from '../../shared/types';
+import { RemoteAccessSettings } from '../components/RemoteAccessSettings';
 
 // Sound event configuration
 interface SoundEventConfig {
@@ -47,9 +48,6 @@ const DEFAULT_SOUND_CONFIG: SoundConfig = {
 };
 
 function SettingsPage() {
-  const [calendarStatus, setCalendarStatus] = useState<{ configured: boolean; accounts: { email: string; error: string | null; lastSyncedAt: number | null }[] }>({ configured: false, accounts: [] });
-  const [calendarBusy, setCalendarBusy] = useState(false);
-  const [calendarMessage, setCalendarMessage] = useState<string | null>(null);
   const [settings, setSettings] = useState<GeneralSettings>(DEFAULT_GENERAL_SETTINGS);
   const [soundConfig, setSoundConfig] = useState<SoundConfig>(DEFAULT_SOUND_CONFIG);
   const [availableSounds, setAvailableSounds] = useState<string[]>([]);
@@ -60,16 +58,7 @@ function SettingsPage() {
   useEffect(() => {
     loadSettings();
     loadAvailableSounds();
-    void window.rhythmDesk.googleCalendarStatus().then(setCalendarStatus).catch(() => setCalendarMessage('Could not load Google Calendar settings.'));
   }, []);
-
-  const calendarAction = async (action: () => Promise<unknown>) => {
-    setCalendarBusy(true);
-    setCalendarMessage(null);
-    try { await action(); setCalendarStatus(await window.rhythmDesk.googleCalendarStatus()); }
-    catch (error) { setCalendarMessage(error instanceof Error ? error.message : 'Google Calendar action failed.'); }
-    finally { setCalendarBusy(false); }
-  };
 
   // Auto-hide save message
   useEffect(() => {
@@ -172,24 +161,7 @@ function SettingsPage() {
         </div>
       )}
 
-      <div className="card">
-        <div className="card-header"><span className="card-title">Google Calendar</span></div>
-        <p className="text-muted">Connect Google accounts to read timed busy events from their visible calendars. The app checks for changes about once a minute.</p>
-        <p className="text-muted">{calendarStatus.configured ? 'OAuth client saved securely on this computer. You can connect more accounts without selecting the JSON again.' : 'Choose your Desktop OAuth client JSON once. RhythmDesk saves it securely on this computer.'}</p>
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <button className="btn btn-secondary" disabled={calendarBusy} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarChooseClient())}>{calendarStatus.configured ? 'Change OAuth client' : 'Choose OAuth client JSON'}</button>
-          <button className="btn btn-primary" disabled={calendarBusy || !calendarStatus.configured} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarConnect())}>Connect Google account</button>
-          <button className="btn btn-secondary" disabled={calendarBusy || !calendarStatus.accounts.length} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarRefresh())}>Sync now</button>
-        </div>
-        {calendarBusy && <p className="text-muted">If signing in, finish the Google consent screen in your browser within 15 minutes. If a previous sign-in expired, start again from Connect Google account.</p>}
-        {calendarStatus.accounts.map(account => <div key={account.email} style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginTop: '0.75rem', flexWrap: 'wrap' }}>
-          <span>{account.email}</span>
-          <span className="text-muted">{account.error ? `Sync error: ${account.error}` : account.lastSyncedAt ? `Synced ${new Date(account.lastSyncedAt).toLocaleString()}` : 'Not synced yet'}</span>
-          <button className="btn btn-secondary" disabled={calendarBusy} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarDisconnect(account.email))}>Disconnect</button>
-        </div>)}
-        {calendarMessage && <p role="alert">{calendarMessage}</p>}
-      </div>
-
+      <RemoteAccessSettings />
       <div className="card">
         <div className="card-header">
           <span className="card-title">Sound</span>

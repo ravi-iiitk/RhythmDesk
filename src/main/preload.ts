@@ -6,15 +6,22 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS, UndoStatus, DisciplineSession, ImportantInterruption } from '../shared/types';
 import { OVERLAY_SYNC_CHANNELS } from '../core/overlaySync';
-import type { PlannedAccess } from '../shared/calendarAccess';
+import type { PlannedAccess, CalendarEventView } from '../shared/calendarAccess';
 
 // Type for the exposed API
 export interface RhythmDeskAPI {
+  remoteAddresses: () => Promise<string[]>;
+  remoteStatus: () => Promise<{ running: boolean; host: string | null; devices: { id: string; name: string }[] }>;
+  remoteStart: (host: string) => Promise<{ running: boolean; host: string | null; devices: { id: string; name: string }[] }>;
+  remoteInvite: () => Promise<{ code: string; expiresAt: number }>;
+  remoteRevoke: (id: string) => Promise<{ running: boolean; host: string | null; devices: { id: string; name: string }[] }>;
+  remoteStop: () => Promise<{ running: boolean; host: string | null; devices: { id: string; name: string }[] }>;
   getPlannedAccess: () => Promise<{ windows: PlannedAccess[]; promptedDate: string | null }>;
   addPlannedAccess: (reason: PlannedAccess['reason'], start: number, end: number) => Promise<void>;
   removePlannedAccess: (id: string) => Promise<void>;
   markPlannedAccessPrompted: (date: string) => Promise<void>;
   googleCalendarStatus: () => Promise<{ configured: boolean; accounts: { email: string; error: string | null; lastSyncedAt: number | null }[] }>;
+  googleCalendarEvents: () => Promise<{ email: string; events: CalendarEventView[] }[]>;
   googleCalendarChooseClient: () => Promise<boolean>;
   googleCalendarConnect: () => Promise<void>;
   googleCalendarDisconnect: (email: string) => Promise<void>;
@@ -131,11 +138,18 @@ export interface RhythmDeskAPI {
 }
 
 const api: RhythmDeskAPI = {
+  remoteAddresses: () => ipcRenderer.invoke('remote:addresses'),
+  remoteStatus: () => ipcRenderer.invoke('remote:status'),
+  remoteStart: host => ipcRenderer.invoke('remote:start', host),
+  remoteInvite: () => ipcRenderer.invoke('remote:invite'),
+  remoteRevoke: id => ipcRenderer.invoke('remote:revoke', id),
+  remoteStop: () => ipcRenderer.invoke('remote:stop'),
   getPlannedAccess: () => ipcRenderer.invoke('planned-access:get'),
   addPlannedAccess: (reason, start, end) => ipcRenderer.invoke('planned-access:add', reason, start, end),
   removePlannedAccess: id => ipcRenderer.invoke('planned-access:remove', id),
   markPlannedAccessPrompted: date => ipcRenderer.invoke('planned-access:prompted', date),
   googleCalendarStatus: () => ipcRenderer.invoke('google-calendar:status'),
+  googleCalendarEvents: () => ipcRenderer.invoke('google-calendar:events'),
   googleCalendarChooseClient: () => ipcRenderer.invoke('google-calendar:choose-client'),
   googleCalendarConnect: () => ipcRenderer.invoke('google-calendar:connect'),
   googleCalendarDisconnect: email => ipcRenderer.invoke('google-calendar:disconnect', email),

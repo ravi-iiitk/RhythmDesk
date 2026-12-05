@@ -1,0 +1,30 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const Module = require('node:module');
+const original = Module._load;
+let available = true;
+Module._load = function(request, parent, main) {
+  if (request === 'electron') return { safeStorage: { isEncryptionAvailable: () => available, getSelectedStorageBackend: () => 'gnome_libsecret', encryptString: str => Buffer.from([...Buffer.from(str)].map(x => x ^ 0x5a)), decryptString: data => Buffer.from([...data].map(x => x ^ 0x5a)).toString() } };
+  return original.call(this, request, parent, main);
+};
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rhythm-devices-test-'));
+(async () => {
+  const { PairedDeviceStore } = require('../dist/main/main/pairedDeviceStore');
+  const file = path.join(dir, 'vault');
+  const store = new PairedDeviceStore(file); await store.load();
+  await store.add({ id: 'phone-1', name: 'Phone', secret: 'ab'.repeat(32) });
+  await assert.rejects(() => store.add({ id: 'phone-1', name: 'Phone', secret: 'ab'.repeat(32) }), /duplicate/);
+  assert.equal(fs.readFileSync(file).includes(Buffer.from('abababab')), false);
+  const restored = new PairedDeviceStore(file); await restored.load();
+  assert.equal(restored.list()[0].name, 'Phone');
+  available = false;
+  await assert.rejects(() => restored.remove('phone-1'), /credential storage/);
+  assert.equal(restored.list().length, 1, 'failed save must not mutate memory');
+  available = true; await restored.remove('phone-1');
+  assert.equal(restored.list().length, 0);
+  await Promise.all([restored.add({ id: 'a', name: 'A', secret: 'ab'.repeat(32) }), restored.add({ id: 'b', name: 'B', secret: 'cd'.repeat(32) })]);
+  assert.equal(restored.list().length, 2, 'concurrent device saves are serialized');
+  console.log('Paired devices persist encrypted, reject duplicates, and revoke safely.');
+})().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => { Module._load = original; fs.rmSync(dir, { recursive: true, force: true }); });

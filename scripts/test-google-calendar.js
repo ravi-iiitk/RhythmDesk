@@ -48,7 +48,7 @@ global.fetch = async (url, options) => {
   if (address.includes('/calendar/v3/users/me/calendarList')) return calendarFailure
     ? { ok: false, status: 403, json: async () => ({ error: { details: [{ reason: calendarFailure }] } }) }
     : { ok: true, json: async () => ({ items: [{ id: 'primary', primary: true }] }) };
-  if (address.includes('/calendar/v3/')) return { ok: true, json: async () => ({ items: [{ id: identity, start: { dateTime: '2026-12-07T09:00:00Z' }, end: { dateTime: '2026-12-07T10:00:00Z' } }] }) };
+  if (address.includes('/calendar/v3/')) return { ok: true, json: async () => ({ items: [{ id: identity, summary: 'Interview', start: { dateTime: '2026-12-07T09:00:00Z' }, end: { dateTime: '2026-12-07T10:00:00Z' } }, { id: 'free', transparency: 'transparent', start: { dateTime: '2026-12-07T09:00:00Z' }, end: { dateTime: '2026-12-07T10:00:00Z' } }] }) };
   throw new Error('Unexpected network request');
 };
 
@@ -62,6 +62,9 @@ global.fetch = async (url, options) => {
   await service.connect();
   assert.equal(service.status().accounts.length, 2);
   assert.equal(service.windows().length, 1, 'Overlapping accounts form one window');
+  const views = service.eventsByAccount(Date.parse('2026-12-07T08:00:00Z'));
+  assert.equal(views.length, 2, 'Each connected account has its own events');
+  assert.ok(views.every(account => account.events.length === 2 && account.events.some(event => event.title === 'Interview' && event.accessEligible) && account.events.some(event => !event.accessEligible)), 'Busy and free events are shown with their access eligibility');
   const vaultBytes = fs.readFileSync(path.join(directory, 'google-calendar-vault'));
   assert.equal(vaultBytes.includes(Buffer.from('test-secret')), false, 'Client secret is not stored in plaintext');
   const recovered = new GoogleCalendarService();

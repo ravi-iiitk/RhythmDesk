@@ -88,7 +88,12 @@ app.whenReady().then(async () => {
   await ready(main, 'Any important commitments today?');
   await new Promise(resolve => setTimeout(resolve, 250));
   fs.writeFileSync('/tmp/rhythmdesk-daily-access.png', (await main.webContents.capturePage()).toPNG());
-  await main.webContents.executeJavaScript(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Done').click()`);
+  await main.webContents.executeJavaScript(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Plan important time').click()`);
+  await ready(main, 'Plan today');
+  assert.ok((await main.webContents.executeJavaScript('document.body.innerText')).includes('Google Calendar'));
+  fs.writeFileSync('/tmp/rhythmdesk-important-time.png', (await main.webContents.capturePage()).toPNG());
+  await main.webContents.executeJavaScript(`location.hash = '/'`);
+  await new Promise(resolve => setTimeout(resolve, 250));
   engine.stop(); // deterministic simulated clock; event wiring remains live
   assert.equal(engine.getState().currentPhase, 'sit');
   let previous = engine.getState().phaseRemainingMs;
@@ -711,7 +716,7 @@ app.whenReady().then(async () => {
   engine.tickInternal();
 
   // Navigate every screen in the real app bundle, including the new form.
-  for (const [route, content] of [['/','No Active Schedule'], ['/schedules','Schedules'], ['/discipline','Add Session'], ['/log','Activity Log'], ['/settings','Settings'], ['/help','Help']]) {
+  for (const [route, content] of [['/','No Active Schedule'], ['/schedules','Schedules'], ['/discipline','Add Session'], ['/important-time','Plan today'], ['/log','Activity Log'], ['/settings','Settings'], ['/help','Help']]) {
     await main.webContents.executeJavaScript(`location.hash = ${JSON.stringify(route)}`);
     await ready(main, content);
   }

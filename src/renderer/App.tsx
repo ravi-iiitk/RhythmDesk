@@ -12,6 +12,7 @@ import HelpPage from './pages/HelpPage';
 import ActivityLogPage from './pages/ActivityLogPage';
 import OverlayView from './components/OverlayView';
 import DailyAccessCheckIn from './components/DailyAccessCheckIn';
+import ImportantTimePage from './pages/ImportantTimePage';
 import {
   TimerTick,
   RestBlockState,
@@ -331,6 +332,12 @@ function App() {
             </NavLink>
           </li>
           <li>
+            <NavLink to="/important-time" className={({ isActive }) => isActive ? 'active' : ''}>
+              <span className="nav-icon">🗓️</span>
+              Important Time
+            </NavLink>
+          </li>
+          <li>
             <NavLink to="/log" className={({ isActive }) => isActive ? 'active' : ''}>
               <span className="nav-icon">📜</span>
               Activity Log
@@ -368,6 +375,7 @@ function App() {
           <Route path="/" element={<DashboardPage tick={currentTick} />} />
           <Route path="/schedules" element={<SchedulesPage />} />
           <Route path="/discipline" element={<DisciplinePage tick={currentTick} />} />
+          <Route path="/important-time" element={<ImportantTimePage />} />
           <Route path="/log" element={<ActivityLogPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/help" element={<HelpPage />} />

@@ -1023,7 +1023,7 @@ function initialize(): void {
     };
     const refreshCalendars = () => { void calendarReady.then(() => googleCalendar.refresh()).then(reconcileAccess).catch(error => logger.warn('Main', 'Google Calendar sync failed', { error: String(error) })); };
     setInterval(reconcileAccess, 1000);
-    setInterval(refreshCalendars, 60000);
+    setInterval(refreshCalendars, 5 * 60_000);
     reconcileAccess();
     refreshCalendars();
 

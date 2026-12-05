@@ -1,0 +1,15 @@
+const assert = require('node:assert/strict');
+const { PairingRegistry } = require('../dist/main/main/pairingRegistry');
+const registry = new PairingRegistry();
+const first = registry.create(1000);
+assert.equal(first.secret.length, 32);
+first.secret.fill(0);
+assert.notDeepEqual(registry.peek(1001).secret, first.secret, 'callers cannot change the stored secret');
+assert.equal(registry.consumeAuthenticated('unknown', 1001), null);
+assert.ok(registry.consumeAuthenticated(first.deviceId, 1001));
+assert.equal(registry.consumeAuthenticated(first.deviceId, 1001), null, 'invitation is single-use');
+const expired = registry.create(2000);
+assert.equal(registry.consumeAuthenticated(expired.deviceId, 122000), null, 'expires at the deadline');
+const cancelled = registry.create(3000); registry.cancel();
+assert.equal(registry.consumeAuthenticated(cancelled.deviceId, 3001), null);
+console.log('Pairing invitations are unique, expiring, isolated and single-use.');
