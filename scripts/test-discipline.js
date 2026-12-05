@@ -7,7 +7,12 @@ const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'rhythmdesk-discipline-')
 app.setPath('userData', userData);
 
 app.whenReady().then(async () => {
-  const { getDisciplineOccurrence, findDisciplineOccurrence, validateDisciplineSession } = require('../dist/main/shared/discipline');
+  const { getDisciplineOccurrence, findDisciplineOccurrence, validateDisciplineSession, disciplineDuration } = require('../dist/main/shared/discipline');
+  assert.deepEqual(disciplineDuration('22:00', '10:33'), { minutes: 753, nextDay: true });
+  assert.deepEqual(disciplineDuration('23:45', '00:15'), { minutes: 30, nextDay: true });
+  assert.deepEqual(disciplineDuration('10:00', '11:00'), { minutes: 60, nextDay: false });
+  assert.equal(disciplineDuration('10:00', '10:00'), null);
+  assert.equal(disciplineDuration('', '10:00'), null);
   const { DEFAULT_SCHEDULE, INITIAL_SESSION_STATE } = require('../dist/main/shared/types');
   const { configStore } = require('../dist/main/core/storage/configStore');
   const { RestBlockService, getRestBlockService } = require('../dist/main/core/restBlockService');
@@ -252,6 +257,21 @@ app.whenReady().then(async () => {
     // Wait for React to commit the interaction, without relying on arbitrary sleeps.
     await win.webContents.executeJavaScript(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
     assert.ok((await win.webContents.executeJavaScript('document.body.innerText')).includes('New session'));
+    assert.match(await win.webContents.executeJavaScript('document.querySelector(".discipline-next-day-warning").innerText'), /next day[\s\S]*9 hr/i);
+    const setTimes = async (start, end) => {
+      await win.webContents.executeJavaScript(`(() => {
+        const inputs = [...document.querySelectorAll('.discipline-form input[type="time"]')];
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        [${JSON.stringify(start)}, ${JSON.stringify(end)}].forEach((value, index) => { setter.call(inputs[index], value); inputs[index].dispatchEvent(new Event('input', { bubbles: true })); inputs[index].dispatchEvent(new Event('change', { bubbles: true })); });
+      })()`);
+      await win.webContents.executeJavaScript(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    };
+    await setTimes('10:00', '11:01');
+    assert.match(await win.webContents.executeJavaScript('document.querySelector(".discipline-duration-warning")?.innerText'), /1 hr 1 min/);
+    await setTimes('10:00', '11:00');
+    assert.equal(await win.webContents.executeJavaScript('!!document.querySelector(".discipline-duration-warning")'), false);
+    await setTimes('23:45', '00:15');
+    assert.match(await win.webContents.executeJavaScript('document.querySelector(".discipline-next-day-warning")?.innerText'), /30 min/);
     const screenshot = await win.webContents.capturePage();
     fs.writeFileSync('/tmp/rhythmdesk-discipline-form.png', screenshot.toPNG());
     win.destroy(); win = null;

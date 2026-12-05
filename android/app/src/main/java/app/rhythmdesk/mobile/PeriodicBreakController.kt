@@ -8,13 +8,15 @@ data class PeriodicBreakState(
     val pendingUntil: Long? = null,
     val longUsage: BreakUsage = BreakUsage(),
     val megaUsage: BreakUsage = BreakUsage(),
+    val shortUsage: BreakUsage = BreakUsage(),
 ) {
+    fun usageFor(kind: BreakKind): BreakUsage = when (kind) { BreakKind.SHORT -> shortUsage; BreakKind.LONG -> longUsage; BreakKind.MEGA -> megaUsage }
     init {
         require((active == null) == (endAt == null) && (pending == null) == (pendingUntil == null))
-        require(active != BreakKind.SHORT && pending != BreakKind.SHORT)
         require(active == null || pending == null)
     }
 }
+fun ScheduleDefinition.breakFor(kind: BreakKind): BreakDefinition = when (kind) { BreakKind.SHORT -> shortBreak; BreakKind.LONG -> longBreak; BreakKind.MEGA -> megaBreak }
 sealed class PeriodicBreakResult {
     data class Applied(val state: PeriodicBreakState) : PeriodicBreakResult()
     data class Denied(val state: PeriodicBreakState, val reason: String) : PeriodicBreakResult()
@@ -25,10 +27,10 @@ object PeriodicBreakController {
     private fun definition(schedule: ScheduleDefinition, kind: BreakKind): BreakDefinition = when (kind) {
         BreakKind.LONG -> schedule.longBreak
         BreakKind.MEGA -> schedule.megaBreak
-        BreakKind.SHORT -> error("Flow short breaks are controlled by the flow")
+        BreakKind.SHORT -> schedule.shortBreak
     }
-    private fun usage(state: PeriodicBreakState, kind: BreakKind): BreakUsage = if (kind == BreakKind.MEGA) state.megaUsage else state.longUsage
-    private fun withUsage(state: PeriodicBreakState, kind: BreakKind, value: BreakUsage): PeriodicBreakState = if (kind == BreakKind.MEGA) state.copy(megaUsage = value) else state.copy(longUsage = value)
+    private fun usage(state: PeriodicBreakState, kind: BreakKind): BreakUsage = when (kind) { BreakKind.SHORT -> state.shortUsage; BreakKind.LONG -> state.longUsage; BreakKind.MEGA -> state.megaUsage }
+    private fun withUsage(state: PeriodicBreakState, kind: BreakKind, value: BreakUsage): PeriodicBreakState = when (kind) { BreakKind.SHORT -> state.copy(shortUsage = value); BreakKind.LONG -> state.copy(longUsage = value); BreakKind.MEGA -> state.copy(megaUsage = value) }
     fun recordWork(state: PeriodicBreakState, countedMs: Long): PeriodicBreakState {
         require(countedMs >= 0 && state.active == null)
         return state.copy(progress = state.progress.copy(workMs = Math.addExact(state.progress.workMs, countedMs)))
@@ -37,7 +39,7 @@ object PeriodicBreakController {
     fun beginDue(state: PeriodicBreakState, schedule: ScheduleDefinition, now: Long, isWorkPhase: Boolean): PeriodicBreakState {
         if (state.active != null || !isWorkPhase) return state
         val rules = schedule.breakRules()
-        val due = BreakScheduling.due(state.progress, rules.first, rules.second, rules.third, schedule.minimumBreakGapMinutes * 60_000L, true, true)
+        val due = BreakScheduling.due(state.progress, rules.first, rules.second, rules.third, schedule.minimumBreakGapMinutes * 60_000L, schedule.mode == ScheduleMode.FLOW_BASED, true)
         val candidate = when {
             state.pending == null -> due
             due != null && due.priority > state.pending.priority -> due

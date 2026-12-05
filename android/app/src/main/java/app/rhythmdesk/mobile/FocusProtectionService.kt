@@ -40,6 +40,7 @@ class FocusProtectionService : Service() {
     private lateinit var windows: WindowManager
     private var endsAt = 0L
     private var discipline: DisciplineWindow? = null
+    private var scheduledFocus: ScheduledFocusWindow? = null
     private var challenge: EmergencyChallenge? = null
     private var challengeStartedAt = 0L
     private var challengeCountdown: TextView? = null
@@ -73,6 +74,7 @@ class FocusProtectionService : Service() {
     }
     override fun onCreate() {
         super.onCreate()
+        running = true
         windows = getSystemService(WINDOW_SERVICE) as WindowManager
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(CHANNEL, "Focus protection", NotificationManager.IMPORTANCE_LOW))
         scope.launch {
@@ -110,9 +112,11 @@ class FocusProtectionService : Service() {
     private fun resolveProtection(now: Long): Boolean {
         val runtime = DisciplineRuntimeStore(this)
         discipline = if (runtime.enabled() && DeviceModeStore(this).load().phoneEnabled) DisciplineWindows.active(DisciplineStore(this).load(), now, ZoneId.systemDefault(), runtime.dismissed(now)) else null
+        val phoneScheduleId = if (DeviceModeStore(this).load().phoneEnabled) runCatching { PhoneFlowStateStore(this).load()?.schedule?.id }.getOrNull() else null
+        scheduledFocus = ScheduledFocusWindows.active(LaptopConfiguration(this).load(), phoneScheduleId, now, ZoneId.systemDefault(), runtime.dismissed(now))
         val focusEnd = getSharedPreferences("manual_focus", MODE_PRIVATE).getLong("endsAt", 0)
-        endsAt = discipline?.end ?: focusEnd
-        return discipline != null || focusEnd > now
+        endsAt = discipline?.end ?: if (focusEnd > now) focusEnd else scheduledFocus?.window?.end ?: 0L
+        return discipline != null || focusEnd > now || scheduledFocus != null
     }
     private fun attach(): Boolean = try {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(32, 32, 32, 32); setBackgroundColor(Color.rgb(21, 19, 44)) }
@@ -128,13 +132,16 @@ class FocusProtectionService : Service() {
         root.removeAllViews()
         if (!challengeVisible) {
             val seconds = ((endsAt - System.currentTimeMillis()).coerceAtLeast(0) + 999) / 1000
-            root.addView(text(if (discipline == null) "Phone Focus" else "Discipline · ${discipline!!.rule.name}", 26f))
+            root.addView(text(if (discipline != null) "Discipline · ${discipline!!.rule.name}" else scheduledFocus?.let { "Focus · ${it.window.rule.name}" } ?: "Phone Focus", 26f))
             root.addView(text(String.format(Locale.US, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60), 40f))
             root.addView(text("Experimental overlay. Android may allow system navigation and calls.", 15f))
             val flow = runCatching { PhoneFlowStateStore(this).load() }.getOrNull()
             if (flow != null && discipline == null) {
                 val kind = flow.periodic.active
-                val label = when (kind) { BreakKind.LONG -> "Long break"; BreakKind.MEGA -> flow.schedule.megaName; else -> flow.current.displayLabel() }
+                val focusMode = scheduledFocus?.mode
+                val activeBreak = kind != null || flow.current.kind == ActivityKind.SHORT_BREAK
+                fun allowed(action: String) = ScheduledFocusActions.allows(focusMode, action, activeBreak)
+                val label = when (kind) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> flow.schedule.megaName; else -> flow.current.displayLabel() }
                 val remaining = (flow.periodic.endAt?.let { (it - System.currentTimeMillis()).coerceAtLeast(0) } ?: PhoneFlowEngine.remaining(flow, System.currentTimeMillis())) / 1000
                 root.addView(text(String.format(Locale.US, "%s · %02d:%02d", label, remaining / 60, remaining % 60), 18f))
                 val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -145,26 +152,32 @@ class FocusProtectionService : Service() {
                 }
                 if (kind == null) {
                     controls.addView(button(if (flow.paused) "Resume" else "Pause") { send(if (flow.paused) PreviewTimerService.RESUME else PreviewTimerService.PAUSE) }.apply {
-                        isEnabled = flow.paused || !PhoneProtectionPolicy.strictBreak(flow, getSharedPreferences("phone_protection", MODE_PRIVATE).getBoolean("strict_breaks", false))
+                        isEnabled = flow.paused || allowed(PreviewTimerService.PAUSE) && !PhoneProtectionPolicy.protected(flow, getSharedPreferences("phone_protection", MODE_PRIVATE).getBoolean("strict_breaks", false))
                     })
-                    controls.addView(button("Restart") { send(PreviewTimerService.RESTART) }.apply { isEnabled = !(flow.current.kind == ActivityKind.SHORT_BREAK && flow.schedule.shortBreak.strict) })
+                    controls.addView(button("Restart") { send(PreviewTimerService.RESTART) }.apply { isEnabled = allowed(PreviewTimerService.RESTART) && !(flow.current.kind == ActivityKind.SHORT_BREAK && flow.schedule.shortBreak.strict) })
                     val canSkip = if (flow.periodic.pending != null) {
                         val options = if (flow.periodic.pending == BreakKind.MEGA) flow.schedule.megaBreak else flow.schedule.longBreak
                         val usage = if (flow.periodic.pending == BreakKind.MEGA) flow.periodic.megaUsage else flow.periodic.longUsage
                         BreakPolicy.actions(options.policy(), usage).canSkip
                     } else if (flow.pendingShort != null) ShortBreakActions.skipPending(flow) is PhoneFlowResult.Applied else PhoneFlowEngine.skip(flow, System.currentTimeMillis(), ZoneId.systemDefault()) is PhoneFlowResult.Applied
-                    controls.addView(button(if (flow.periodic.pending != null || flow.pendingShort != null) "Skip pending" else "Skip") { send(PreviewTimerService.SKIP) }.apply { isEnabled = canSkip })
+                    controls.addView(button(if (flow.periodic.pending != null || flow.pendingShort != null) "Skip pending" else "Skip") { send(PreviewTimerService.SKIP) }.apply { isEnabled = canSkip && allowed(PreviewTimerService.SKIP) })
+                    if (flow.current.kind == ActivityKind.SIT_TO_STAND || flow.current.kind == ActivityKind.STAND_TO_SIT) {
+                        flow.schedule.transitionPostponeMinutes.sorted().filter { TransitionActions.postpone(flow, it, System.currentTimeMillis()) is PhoneFlowResult.Applied }.forEach { minutes ->
+                            controls.addView(button(if (flow.current.kind == ActivityKind.SIT_TO_STAND) "Stay seated ${minutes}m" else "Stay standing ${minutes}m") { send(PreviewTimerService.POSTPONE_TRANSITION, minutes) }.apply { isEnabled = allowed(PreviewTimerService.POSTPONE_TRANSITION) })
+                        }
+                    }
                     if (flow.current.kind == ActivityKind.SHORT_BREAK) {
                         val available = BreakPolicy.actions(flow.schedule.shortBreak.policy(), BreakUsage(flow.shortSkips, flow.shortPostpones))
-                        available.postponeMinutes.sorted().forEach { minutes -> controls.addView(button("Postpone ${minutes}m") { send(PreviewTimerService.POSTPONE, minutes) }.apply { isEnabled = flow.pendingShort == null }) }
+                        available.postponeMinutes.sorted().forEach { minutes -> controls.addView(button("Postpone ${minutes}m") { send(PreviewTimerService.POSTPONE, minutes) }.apply { isEnabled = flow.pendingShort == null && allowed(PreviewTimerService.POSTPONE) }) }
                     }
                 } else {
-                    val options = if (kind == BreakKind.MEGA) flow.schedule.megaBreak else flow.schedule.longBreak
-                    val usage = if (kind == BreakKind.MEGA) flow.periodic.megaUsage else flow.periodic.longUsage
+                    val options = flow.schedule.breakFor(kind)
+                    val usage = flow.periodic.usageFor(kind)
                     val available = BreakPolicy.actions(options.policy(), usage)
-                    controls.addView(button("Skip break") { send(PreviewTimerService.SKIP) }.apply { isEnabled = available.canSkip })
-                    available.postponeMinutes.sorted().forEach { minutes -> controls.addView(button("Postpone ${minutes}m") { send(PreviewTimerService.POSTPONE, minutes) }) }
+                    controls.addView(button("Skip break") { send(PreviewTimerService.SKIP) }.apply { isEnabled = available.canSkip && allowed(PreviewTimerService.SKIP) })
+                    available.postponeMinutes.sorted().forEach { minutes -> controls.addView(button("Postpone ${minutes}m") { send(PreviewTimerService.POSTPONE, minutes) }.apply { isEnabled = allowed(PreviewTimerService.POSTPONE) }) }
                 }
+                if (allowed(PreviewTimerService.EXTEND) && PhoneDurationActions.extend(flow, 2) is PhoneFlowResult.Applied) controls.addView(button("Extend 2m") { send(PreviewTimerService.EXTEND, 2) })
                 root.addView(HorizontalScrollView(this).apply { addView(controls) })
             }
             val activeDiscipline = discipline
@@ -211,6 +224,12 @@ class FocusProtectionService : Service() {
     private fun emergencyExit() {
         val now = System.currentTimeMillis()
         DisciplineRuntimeStore(this).dismissCurrent(DisciplineStore(this).load(), now, ZoneId.systemDefault())
+        val runtime = DisciplineRuntimeStore(this)
+        val phoneScheduleId = runCatching { PhoneFlowStateStore(this).load()?.schedule?.id }.getOrNull()
+        while (true) {
+            val window = ScheduledFocusWindows.active(LaptopConfiguration(this).load(), phoneScheduleId, now, ZoneId.systemDefault(), runtime.dismissed(now)) ?: break
+            runtime.dismiss(window.window, now)
+        }
         getSharedPreferences("manual_focus", MODE_PRIVATE).edit().remove("endsAt").commit()
         ScheduleWake(this).refresh()
         stopProtection()
@@ -222,7 +241,7 @@ class FocusProtectionService : Service() {
         sendTimerHold("important-time", false); sendTimerHold("discipline", false); stopSelf()
     }
     private fun detach() { view?.let { try { windows.removeView(it) } catch (_: RuntimeException) { } }; view = null; overlayShowing = false; challengeCountdown = null }
-    override fun onDestroy() { handler.removeCallbacks(tick); scope.cancel(); detach(); super.onDestroy() }
+    override fun onDestroy() { running = false; handler.removeCallbacks(tick); scope.cancel(); detach(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
-    companion object { const val START = "app.rhythmdesk.mobile.FOCUS_START"; const val MINUTES = "minutes"; private const val CHANNEL = "phone_focus"; private const val ID = 1002; @Volatile var overlayShowing = false; private set }
+    companion object { const val START = "app.rhythmdesk.mobile.FOCUS_START"; const val MINUTES = "minutes"; private const val CHANNEL = "phone_focus"; private const val ID = 1002; @Volatile var overlayShowing = false; private set; @Volatile var running = false; private set }
 }

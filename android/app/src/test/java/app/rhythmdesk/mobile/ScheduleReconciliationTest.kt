@@ -38,4 +38,12 @@ class ScheduleReconciliationTest {
         assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, CurrentRun("work", RunOrigin.SCHEDULED), false, now, zone, DeviceMode.LAPTOP_REMOTE))
         assertEquals(ScheduleTransition.Start("work"), ScheduleReconciliation.decide(schedules, null, true, now, zone, DeviceMode.BOTH))
     }
+    @Test fun syncCannotReplaceAnActiveOrPendingBreak() {
+        val started = PhoneFlowEngine.start(schedule("work"), now, zone)
+        assertFalse(reconciliationProtected(started, true))
+        val active = started.copy(periodic = PeriodicBreakState(active = BreakKind.LONG, endAt = now + 60_000))
+        assertTrue(reconciliationProtected(active, true))
+        val pending = started.copy(periodic = PeriodicBreakState(pending = BreakKind.MEGA, pendingUntil = now + 60_000))
+        assertTrue(reconciliationProtected(pending, true))
+    }
 }

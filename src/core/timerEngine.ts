@@ -3689,6 +3689,10 @@ export class TimerEngine extends EventEmitter {
     return this.getStrictModeForPhase(this.state.currentPhase);
   }
 
+  isStrictBreakActive(): boolean {
+    return isBreakPhase(this.state.currentPhase) && this.getStrictModeForCurrentPhase();
+  }
+
   /**
    * Check if postpone is currently allowed
    * Uses per-break-type limits

@@ -14,7 +14,8 @@ class PairingInvitationTest {
     }
     @Test fun rejectsExpiredLongLivedAndInvalidCodes() {
         assertThrows(IllegalArgumentException::class.java) { PairingInvitation.parse(code().toString(), 120_000) }
-        assertThrows(IllegalArgumentException::class.java) { PairingInvitation.parse(code().put("expiresAt", 120_001).toString(), 0) }
+        PairingInvitation.parse(code().put("expiresAt", 180_000).toString(), 0)
+        assertThrows(IllegalArgumentException::class.java) { PairingInvitation.parse(code().put("expiresAt", 180_001).toString(), 0) }
         assertThrows(IllegalArgumentException::class.java) { PairingInvitation.parse(code().put("host", "example.com").toString(), 1) }
         assertThrows(IllegalArgumentException::class.java) { PairingInvitation.parse(code().put("secret", "abc").toString(), 1) }
     }

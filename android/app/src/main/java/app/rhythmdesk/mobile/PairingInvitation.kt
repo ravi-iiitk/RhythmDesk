@@ -10,7 +10,9 @@ data class PairingInvitation(val pairing: LaptopPairing, val expiresAt: Long) {
             val json = JSONObject(text)
             require(json.getInt("version") == 1) { "Unsupported pairing code." }
             val expiresAt = json.getLong("expiresAt")
-            require(expiresAt > now && expiresAt - now <= 120_000) { "Pairing code has expired or is invalid." }
+            // Allow the same bounded clock skew accepted by the laptop's signed-request verifier.
+            // The laptop remains authoritative and rejects invitations after its own expiry.
+            require(expiresAt > now && expiresAt - now <= 180_000) { "Pairing code has expired or is invalid." }
             fun hex(value: String): ByteArray {
                 require(value.matches(Regex("[0-9a-fA-F]{64}"))) { "Invalid pairing code." }
                 return value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()

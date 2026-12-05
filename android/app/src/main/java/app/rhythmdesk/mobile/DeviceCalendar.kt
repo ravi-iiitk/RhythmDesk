@@ -30,6 +30,14 @@ object PhoneCalendarSnapshots {
 
 /** Reads calendars the user has already synced to Android; it never edits them. */
 class DeviceCalendar(private val context: Context) {
+    fun accounts(): List<String> {
+        val result = mutableSetOf<String>()
+        val columns = arrayOf(CalendarContract.Calendars.ACCOUNT_NAME, CalendarContract.Calendars.ACCOUNT_TYPE, CalendarContract.Calendars.VISIBLE)
+        context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, columns, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) if (cursor.getString(1) == "com.google" && cursor.getInt(2) != 0) result.add(cursor.getString(0) ?: "Google account")
+        }
+        return result.sorted()
+    }
     fun load(start: Long, end: Long): List<PhoneCalendarEvent> {
         require(end > start)
         val accountByCalendar = mutableMapOf<Long, String>()

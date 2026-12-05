@@ -9,7 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import java.time.ZoneId
 
-/** Experimental scheduler: it only drives preview flows; no strict or break enforcement. */
+/** Schedules the next phone timer, work schedule or Discipline boundary. */
 class ScheduleWake(private val context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("phone_schedule_wake", Context.MODE_PRIVATE)
@@ -20,12 +20,14 @@ class ScheduleWake(private val context: Context) {
     private fun pending(): PendingIntent = PendingIntent.getBroadcast(app, 0, Intent(app, ScheduleWakeReceiver::class.java).setAction(ACTION_WAKE), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     fun refresh() {
         alarms.cancel(pending())
-        if (!canSchedule() || !DeviceModeStore(app).load().phoneEnabled) return
+        if (!canSchedule()) return
         val now = System.currentTimeMillis(); val zone = ZoneId.systemDefault()
-        val scheduleNext = if (enabled()) ScheduleBoundaries.nextChange(ScheduleStore(app).load().map { it.schedule() }, now, zone) else null
+        val phoneEnabled = DeviceModeStore(app).load().phoneEnabled
+        val scheduleNext = if (phoneEnabled && enabled()) ScheduleBoundaries.nextChange(LaptopConfiguration(app).timerSchedules(ScheduleStore(app).load()).map { it.schedule() }, now, zone) else null
         val discipline = DisciplineRuntimeStore(app)
-        val disciplineNext = if (discipline.enabled()) DisciplineWindows.nextChange(DisciplineStore(app).load(), now, zone, discipline.dismissed(now)) else null
-        val next = listOfNotNull(scheduleNext, disciplineNext).minOrNull() ?: return
+        val disciplineNext = if (phoneEnabled && discipline.enabled()) DisciplineWindows.nextChange(DisciplineStore(app).load(), now, zone, discipline.dismissed(now)) else null
+        val timerNext = runCatching { PhoneWakeTimes.next(PhoneFlowStateStore(app).load(), now) }.getOrNull()
+        val next = listOfNotNull(scheduleNext, disciplineNext, timerNext).minOrNull() ?: return
         try { alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending()) }
         catch (_: SecurityException) { /* Permission was revoked between checking and scheduling. */ }
     }
@@ -38,7 +40,8 @@ class ScheduleWakeReceiver : BroadcastReceiver() {
         wake.refresh()
         // Exact alarm delivery can start the foreground service. On boot/time changes Android
         // may deny the start; the next launch or boundary will reconcile it again.
-        if (wake.enabled() && wake.canSchedule()) try {
+        val hasTimer = runCatching { PhoneFlowStateStore(context).load() != null }.getOrDefault(false)
+        if ((wake.enabled() || hasTimer) && wake.canSchedule()) try {
             context.startForegroundService(Intent(context, PreviewTimerService::class.java).setAction(PreviewTimerService.RECONCILE))
         } catch (_: IllegalStateException) { }
           catch (_: SecurityException) { }

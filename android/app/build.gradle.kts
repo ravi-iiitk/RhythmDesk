@@ -4,7 +4,7 @@ plugins {
 }
 android {
     namespace = "app.rhythmdesk.mobile"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "app.rhythmdesk.mobile"
         minSdk = 26
@@ -24,6 +24,12 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.6.2")
+    implementation("androidx.camera:camera-core:1.5.1")
+    implementation("androidx.camera:camera-camera2:1.5.1")
+    implementation("androidx.camera:camera-lifecycle:1.5.1")
+    implementation("androidx.camera:camera-view:1.5.1")
+    implementation("androidx.fragment:fragment:1.7.1")
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20180813")
 }

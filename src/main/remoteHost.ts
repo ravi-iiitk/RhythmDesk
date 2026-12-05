@@ -4,6 +4,7 @@ import { PairedDeviceStore } from './pairedDeviceStore';
 import { PairedRemoteServer, RemoteServerHandler } from './pairedRemoteServer';
 import { PairingRegistry } from './pairingRegistry';
 import { loadOrCreateRemoteIdentity } from './remoteIdentity';
+import logger from '../core/logger';
 
 /** Explicitly enabled local listener. Secrets never appear in status or logs. */
 export class RemoteHost {
@@ -34,6 +35,7 @@ export class RemoteHost {
       this.store = store;
       this.server = server;
       this.binding = { host, port, fingerprint: identity.fingerprint };
+      logger.info('PhoneRemote', 'Remote listener started', { host, port });
     } finally { this.starting = false; }
   }
   status(): { running: boolean; host: string | null; devices: { id: string; name: string }[] } {
@@ -43,12 +45,14 @@ export class RemoteHost {
     if (!this.server || !this.store || !this.binding) throw new Error('Start laptop remote access first.');
     if (this.invitationId) this.server.cancelInvitation(this.invitationId);
     const invitation = this.registry.create(Date.now());
+    logger.info('PhoneRemote', 'Pairing invitation created', { expiresAt: invitation.expiresAt });
     this.invitationId = invitation.deviceId;
     const store = this.store;
     this.server.inviteDevice(invitation.deviceId, invitation.secret, invitation.expiresAt, async () => {
       const accepted = this.registry.consumeAuthenticated(invitation.deviceId, Date.now());
       if (!accepted) throw new Error('Pairing invitation expired.');
       await store.add({ id: accepted.deviceId, name: 'Android phone', secret: accepted.secret.toString('hex') });
+      logger.info('PhoneRemote', 'Phone paired successfully');
       if (this.invitationId === accepted.deviceId) this.invitationId = null;
     });
     const code = JSON.stringify({ version: 1, host: this.binding.host, port: this.binding.port, deviceId: invitation.deviceId, secret: invitation.secret.toString('hex'), fingerprint: this.binding.fingerprint, expiresAt: invitation.expiresAt });
@@ -67,5 +71,6 @@ export class RemoteHost {
     const server = this.server;
     this.server = null; this.store = null; this.binding = null;
     if (server) await server.stop();
+    logger.info('PhoneRemote', 'Remote listener stopped');
   }
 }

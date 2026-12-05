@@ -19,10 +19,11 @@
     "test": "npm run build:main && node scripts/run-session-tests.js",
     "test:collision": "npm run build:main && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-break-collision.js",
     "test:calendar": "npm run build:main && node scripts/test-google-calendar.js && node scripts/test-calendar-access.js",
+    "test:qr": "npm run build:renderer && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-qr-policy.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src --ext .ts,.tsx",
     "test:discipline": "npm run build && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline-restart.js",
-    "test:regression": "npm run typecheck && npm run lint && npm run build && node scripts/run-session-tests.js && node scripts/test-emergency-math.js && node scripts/test-google-calendar.js && node scripts/test-calendar-access.js && node scripts/test-focus-guardian.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-break-collision.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline-restart.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-app-regression.js",
+    "test:regression": "npm run typecheck && npm run lint && npm run build && node scripts/run-session-tests.js && node scripts/test-emergency-math.js && node scripts/test-google-calendar.js && node scripts/test-calendar-access.js && node scripts/test-focus-guardian.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-qr-policy.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-break-collision.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline-restart.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-app-regression.js",
     "test:guardian": "npm run build:main && node scripts/test-focus-guardian.js"
   },
   "build": {
@@ -78,10 +79,12 @@
   "dependencies": {
     "@kutalia/whisper-node-addon": "^1.1.0",
     "electron-store": "^8.1.0",
+    "qrcode": "^1.5.4",
     "uuid": "^9.0.0"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^18.2.45",
     "@types/react-dom": "^18.2.18",
     "@types/uuid": "^9.0.7",

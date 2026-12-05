@@ -25,6 +25,7 @@ import { googleCalendar } from './googleCalendar';
 import { plannedAccess } from '../core/plannedAccess';
 import { RemoteHost } from './remoteHost';
 import { remoteTimerActions } from './remoteTimerActions';
+import { remoteConfiguration } from './remoteConfiguration';
 import type { PlannedAccess } from '../shared/calendarAccess';
 import { EMERGENCY_QUESTION_COUNT, EMERGENCY_TIME_LIMIT_MS, EmergencyMathQuestion, generateEmergencyQuestions } from '../shared/emergencyMath';
 import {
@@ -46,7 +47,9 @@ import {
 export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resolve()): void {
   const timerEngine = getTimerEngine();
   const challenges = new Map<number, { questions: EmergencyMathQuestion[]; index: number; expiresAt: number }>();
-  const remoteHost = new RemoteHost(app.getPath('userData'), remoteTimerActions(timerEngine, () => getRestBlockService().isDisciplineActive(), { pause: () => pauseTimer(), resume: () => resumeTimer() }, () => importantInterruption.get()?.endsAt ?? null));
+  const remoteHost = new RemoteHost(app.getPath('userData'), remoteTimerActions(timerEngine, () => getRestBlockService().isDisciplineActive(), { pause: () => pauseTimer(), resume: () => resumeTimer() }, () => importantInterruption.get()?.endsAt ?? null, () => {
+    return remoteConfiguration(configService.getSchedules(), configService.getGeneralSettings());
+  }));
   const ensureRemoteSettings = (senderId: number) => {
     if (getMainWindow()?.webContents.id !== senderId || isFocusLockdownActive() || getRestBlockService().isStrictDisciplineActive() || (getOverlayWindow()?.isVisible() && isOverlayStrict())) throw new Error('Open laptop pairing from Settings outside a strict session.');
   };

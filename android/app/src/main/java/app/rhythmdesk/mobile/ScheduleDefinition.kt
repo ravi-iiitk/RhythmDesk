@@ -4,7 +4,7 @@ import java.time.LocalTime
 
 enum class ScheduleMode { RULE_BASED, FLOW_BASED }
 enum class ActivityKind { SIT, STAND, SIT_TO_STAND, STAND_TO_SIT, SHORT_BREAK, CUSTOM }
-data class ActivityDefinition(val id: String, val kind: ActivityKind, val durationSeconds: Int, val label: String = "", val showOverlay: Boolean = false, val allowPause: Boolean = false, val strict: Boolean = false, val countsAsWork: Boolean = false) {
+data class ActivityDefinition(val id: String, val kind: ActivityKind, val durationSeconds: Int, val label: String = "", val showOverlay: Boolean = false, val allowPause: Boolean = false, val strict: Boolean = false, val countsAsWork: Boolean = false, val color: String = "", val message: String = "") {
     init { require(id.isNotBlank() && durationSeconds > 0) }
 }
 data class BreakDefinition(val enabled: Boolean, val intervalMinutes: Int, val durationMinutes: Int, val strict: Boolean, val allowSkip: Boolean, val maxSkips: Int, val allowPostpone: Boolean, val maxPostpones: Int, val postponeMinutes: Set<Int>) {
@@ -39,6 +39,8 @@ data class ScheduleDefinition(
     val transitionMaxPostpones: Int,
     val transitionPostponeMinutes: Set<Int>,
     val autoStartNext: Boolean,
+    val sitToStandStrict: Boolean? = null,
+    val standToSitStrict: Boolean? = null,
 ) {
     init {
         require(id.isNotBlank() && name.isNotBlank() && name.length <= 120 && start != end && days.all { it in 0..6 })
@@ -48,6 +50,11 @@ data class ScheduleDefinition(
         require(steps.map { it.id }.toSet().size == steps.size)
     }
     fun schedule(): WorkSchedule = WorkSchedule(id, name, days, start, end, priority, createdAt, enabled)
+    fun transitionStrict(kind: ActivityKind): Boolean = when (kind) {
+        ActivityKind.SIT_TO_STAND -> sitToStandStrict ?: strictActivities
+        ActivityKind.STAND_TO_SIT -> standToSitStrict ?: strictActivities
+        else -> false
+    }
     fun breakRules(): Triple<BreakRule, BreakRule, BreakRule> = Triple(
         BreakRule(shortBreak.enabled, shortBreak.intervalMinutes * 60_000L),
         BreakRule(longBreak.enabled, longBreak.intervalMinutes * 60_000L),

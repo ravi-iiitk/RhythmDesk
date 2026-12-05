@@ -42,4 +42,18 @@ class FlowWorkAccountingTest {
         assertEquals(ActivityKind.SIT, PhoneFlowEngine.advance(state, 25_000, zone).current.kind)
         assertNull(FlowWorkAccounting.account(state, 0, 25_000).lastShortCompletionWorkMs)
     }
+    @Test fun countsNaturalShortBreakCompletionsAcrossFastForwardedCycles() {
+        val state = PhoneFlowEngine.start(schedule, 0, zone)
+        assertEquals(0L, FlowWorkAccounting.account(state, 0, 16_999).shortCompletions)
+        assertEquals(1L, FlowWorkAccounting.account(state, 0, 17_000).shortCompletions)
+        assertEquals(4L, FlowWorkAccounting.account(state, 0, 100_000).shortCompletions)
+        assertEquals(0L, FlowWorkAccounting.account(state, 0, 100_000, true).shortCompletions)
+    }
+    @Test fun countsMultipleShortBreaksAndDoesNotCountUnfinishedPausedBreak() {
+        val twoBreaks = schedule.copy(steps = schedule.steps + ActivityDefinition("second", ActivityKind.SHORT_BREAK, 3))
+        val state = PhoneFlowEngine.start(twoBreaks, 0, zone)
+        assertEquals(4L, FlowWorkAccounting.account(state, 0, 56_000).shortCompletions)
+        val paused = PhoneFlowEngine.pause(state, 12_000, zone)
+        assertEquals(0L, FlowWorkAccounting.account(paused, 12_000, 60_000).shortCompletions)
+    }
 }

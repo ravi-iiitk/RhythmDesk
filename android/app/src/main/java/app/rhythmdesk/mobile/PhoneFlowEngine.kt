@@ -21,9 +21,12 @@ data class PhoneFlowState(
     val shortPostpones: Int = 0,
     val pendingShort: PendingShortBreak? = null,
     val shortReturn: ShortBreakReturn? = null,
+    val transitionPostpones: Int = 0,
+    val manualRest: PhoneManualRest? = null,
+    val completedBreaks: PhoneCompletedBreaks? = null,
 ) {
     init {
-        require(schedule.mode == ScheduleMode.FLOW_BASED && index in schedule.steps.indices && remainingMs >= 0 && shortSkips >= 0 && shortPostpones >= 0)
+        require(index in schedule.steps.indices && remainingMs >= 0 && shortSkips >= 0 && shortPostpones >= 0 && transitionPostpones >= 0)
         require((holdSince == null) == holdOwners.isEmpty() && holdOwners.all { it.isNotBlank() })
         require(pendingShort == null || pendingShort.index in schedule.steps.indices && schedule.steps[pendingShort.index].kind == ActivityKind.SHORT_BREAK)
         require((pendingShort == null && periodic.pending == null) || schedule.steps.any { it.kind != ActivityKind.SHORT_BREAK })
@@ -44,10 +47,10 @@ object PhoneFlowEngine {
     private fun duration(step: ActivityDefinition): Long = step.durationSeconds.toLong() * 1000
     fun resetDay(state: PhoneFlowState, now: Long, zone: ZoneId): PhoneFlowState {
         val today = day(now, zone)
-        return if (state.usageDay == today) state else state.copy(usageDay = today, shortSkips = 0, shortPostpones = 0, periodic = state.periodic.copy(longUsage = BreakUsage(), megaUsage = BreakUsage()))
+        return if (state.usageDay == today) state else state.copy(usageDay = today, shortSkips = 0, shortPostpones = 0, transitionPostpones = 0, periodic = state.periodic.copy(longUsage = BreakUsage(), megaUsage = BreakUsage(), shortUsage = BreakUsage()))
     }
     fun start(schedule: ScheduleDefinition, now: Long, zone: ZoneId): PhoneFlowState {
-        require(schedule.mode == ScheduleMode.FLOW_BASED && schedule.steps.isNotEmpty())
+        require(schedule.steps.isNotEmpty())
         val first = duration(schedule.steps.first())
         return PhoneFlowState(schedule, 0, first, Math.addExact(now, first), day(now, zone), lastAccountingAt = now)
     }
@@ -93,6 +96,7 @@ object PhoneFlowEngine {
     }
     fun skip(state: PhoneFlowState, now: Long, zone: ZoneId): PhoneFlowResult {
         val current = advance(state, now, zone)
+        if (current.schedule.transitionStrict(current.current.kind) || current.current.kind == ActivityKind.CUSTOM && current.current.strict && current.current.showOverlay) return PhoneFlowResult.Denied(current, "This protected activity cannot be skipped.")
         val isBreak = current.current.kind == ActivityKind.SHORT_BREAK
         if (isBreak) {
             val options = current.schedule.shortBreak.policy()

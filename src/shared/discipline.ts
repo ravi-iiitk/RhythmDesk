@@ -2,6 +2,14 @@ import { DisciplineSession } from './types';
 
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** Clock-time duration for the editor; actual durations can vary across DST changes. */
+export function disciplineDuration(start: string, end: string): { minutes: number; nextDay: boolean } | null {
+  if (!TIME.test(start) || !TIME.test(end) || start === end) return null;
+  const [startHour, startMinute] = start.split(':').map(Number);
+  const [endHour, endMinute] = end.split(':').map(Number);
+  const nextDay = end < start;
+  return { minutes: endHour * 60 + endMinute - startHour * 60 - startMinute + (nextDay ? 1440 : 0), nextDay };
+}
 export function validateDisciplineSession(session: DisciplineSession): void {
   if (!session || typeof session.id !== 'string' || !session.id.trim()
     || typeof session.name !== 'string' || !session.name.trim() || session.name.length > 120

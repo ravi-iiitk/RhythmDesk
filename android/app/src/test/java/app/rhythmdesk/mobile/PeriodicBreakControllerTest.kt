@@ -43,4 +43,19 @@ class PeriodicBreakControllerTest {
         val due = PeriodicBreakController.recordWork(delayed, 90 * 60_000L)
         assertEquals(BreakKind.MEGA, PeriodicBreakController.beginDue(due, schedule, 2000, true).active)
     }
+    @Test fun ruleBasedShortBreakHonorsStrictSkipAndPostponeLimits() {
+        val rule = schedule.copy(mode = ScheduleMode.RULE_BASED, shortBreak = short.copy(allowSkip = true, maxSkips = 1, allowPostpone = true, maxPostpones = 1, postponeMinutes = setOf(5)))
+        val active = PeriodicBreakController.beginDue(PeriodicBreakState(BreakProgressState(30 * 60_000L)), rule, 1000, true)
+        assertEquals(BreakKind.SHORT, active.active)
+        assertTrue(PeriodicBreakController.finish(active, rule, 1001) is PeriodicBreakResult.Denied)
+        val deferred = (PeriodicBreakController.postpone(active, rule, 5, 1000) as PeriodicBreakResult.Applied).state
+        assertEquals(1, deferred.shortUsage.postponesToday)
+        val resumed = PeriodicBreakController.beginDue(deferred, rule, deferred.pendingUntil!!, true)
+        assertTrue(PeriodicBreakController.postpone(resumed, rule, 5, resumed.endAt!!) is PeriodicBreakResult.Denied)
+        val skipped = (PeriodicBreakController.skip(resumed, rule) as PeriodicBreakResult.Applied).state
+        assertEquals(1, skipped.shortUsage.skipsToday)
+    }
+    @Test fun flowModeStillDoesNotTriggerPeriodicShortBreaks() {
+        assertNull(PeriodicBreakController.beginDue(PeriodicBreakState(BreakProgressState(30 * 60_000L)), schedule, 1000, true).active)
+    }
 }

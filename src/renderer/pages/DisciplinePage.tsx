@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { DisciplineSession, TimerTick } from '../../shared/types';
-import { validateDisciplineSession } from '../../shared/discipline';
+import { disciplineDuration, validateDisciplineSession } from '../../shared/discipline';
 import { formatDuration } from '../../shared/timeUtils';
 import { useSearchParams } from 'react-router-dom';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const displayTime = (time: string): string => {
+  const [hour, minute] = time.split(':').map(Number);
+  return `${hour % 12 || 12}:${String(minute).padStart(2, '0')} ${hour < 12 ? 'AM' : 'PM'}`;
+};
 const freshSession = (): DisciplineSession => ({
   id: uuidv4(), name: '', startTime: '22:00', endTime: '07:00',
   daysOfWeek: [], dates: [], enabled: true, mode: 'strict',
@@ -21,6 +25,8 @@ export default function DisciplinePage({ tick }: { tick: TimerTick | null }) {
   const [busy, setBusy] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const active = tick?.restBlock?.isActive && tick.restBlock.kind === 'discipline' ? tick.restBlock : null;
+  const duration = draft ? disciplineDuration(draft.startTime, draft.endTime) : null;
+  const durationText = duration ? [duration.minutes >= 60 ? `${Math.floor(duration.minutes / 60)} hr` : '', duration.minutes % 60 ? `${duration.minutes % 60} min` : ''].filter(Boolean).join(' ') : '';
 
   useEffect(() => {
     window.rhythmDesk.getDisciplineSessions().then(setSessions).catch(e => setError(String(e)));
@@ -98,7 +104,14 @@ export default function DisciplinePage({ tick }: { tick: TimerTick | null }) {
         </select></label>
       </div>
       <p className="text-muted">{draft.mode === 'strict' ? 'Strict: the blocking screen stays until the end time. Emergency access is available for mistakes or emergencies.' : 'Non-strict: the blocking screen offers an End This Session Early button. Future occurrences remain scheduled.'}</p>
-      {draft.endTime < draft.startTime && <p>Ends the following day. Choose the days or dates on which the session starts.</p>}
+      {duration?.nextDay ? <div className="discipline-duration-warning discipline-next-day-warning" role="alert">
+        <strong>⚠ This session ends the next day</strong>
+        <p>It runs for {durationText}, from {displayTime(draft.startTime)} until {displayTime(draft.endTime)} the following day. Check AM and PM carefully.</p>
+        <p>{draft.mode === 'strict' ? 'Strict mode blocks your laptop for this entire period unless you use emergency access.' : 'The session can be ended early in non-strict mode.'} Choose the days or dates on which the session starts.</p>
+      </div> : duration && duration.minutes > 60 ? <div className="discipline-duration-warning" role="alert">
+        <strong>⚠ Long Discipline session: {durationText}</strong>
+        <p>Check the start and end times. {draft.mode === 'strict' ? 'Strict mode blocks your laptop for the full session unless you use emergency access.' : 'The session can be ended early in non-strict mode.'}</p>
+      </div> : null}
       <label className="form-label">Repeat<select className="form-input" value={dateMode ? 'dates' : 'weekly'} onChange={e => setDateMode(e.target.value === 'dates')}>
         <option value="weekly">Every week</option><option value="dates">Specific dates</option>
       </select></label>
