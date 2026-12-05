@@ -3,13 +3,15 @@
  */
 
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { Routes, Route, NavLink, useLocation } from 'react-router-dom';
+import { Routes, Route, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import DashboardPage from './pages/DashboardPage';
 import SchedulesPage from './pages/SchedulesPage';
+import DisciplinePage from './pages/DisciplinePage';
 import SettingsPage from './pages/SettingsPage';
 import HelpPage from './pages/HelpPage';
 import ActivityLogPage from './pages/ActivityLogPage';
 import OverlayView from './components/OverlayView';
+import DailyAccessCheckIn from './components/DailyAccessCheckIn';
 import {
   TimerTick,
   RestBlockState,
@@ -17,6 +19,7 @@ import {
   ConfiguredDurations,
   FocusSessionMode,
   INITIAL_OFFICE_FOCUS_LOCK_STATE,
+  ImportantInterruption,
 } from '../shared/types';
 
 const FALLBACK_BREAK_PROGRESS: BreakProgress = {
@@ -32,10 +35,18 @@ const FALLBACK_BREAK_PROGRESS: BreakProgress = {
   workTimeSinceLongBreakMs: 0,
   msUntilNextLongBreak: 0,
   longBreakProgress: 0,
+  megaBreakEnabled: false,
+  megaBreakName: 'Mega Break',
+  megaBreakEveryMinutes: 0,
+  megaBreakDurationMinutes: 0,
+  workTimeSinceMegaBreakMs: 0,
+  msUntilNextMegaBreak: 0,
+  megaBreakProgress: 0,
   nextBreakType: null,
   nextBreakInMs: 0,
   shortBreakCountToday: 0,
   longBreakCountToday: 0,
+  megaBreakCountToday: 0,
 };
 
 const FALLBACK_CONFIGURED_DURATIONS: ConfiguredDurations = {
@@ -45,6 +56,7 @@ const FALLBACK_CONFIGURED_DURATIONS: ConfiguredDurations = {
   standToSitTransitionSeconds: 0,
   shortBreakDurationMinutes: 0,
   longBreakDurationMinutes: 0,
+  megaBreakDurationMinutes: 0,
 };
 
 function createFallbackTickForRestBlock(restBlockState: RestBlockState): TimerTick {
@@ -59,6 +71,7 @@ function createFallbackTickForRestBlock(restBlockState: RestBlockState): TimerTi
     phaseRemainingMs: restBlockState.remainingMs,
     phaseTotalMs: restBlockState.durationMs,
     phaseOriginalDurationMs: restBlockState.durationMs,
+    isContinuingAfterTransition: false,
     nextPhase: 'sit',
     nextPhaseDurationMs: 0,
     thenPhase: 'stand',
@@ -72,6 +85,7 @@ function createFallbackTickForRestBlock(restBlockState: RestBlockState): TimerTi
     pendingBreakInMs: 0,
     isFlowStale: false,
     postponeCountToday: 0,
+    currentBreakPostponeCountToday: 0,
     maxPostponesPerDay: 0,
     canPostpone: false,
     postponeOptions: [],
@@ -89,9 +103,25 @@ function createFallbackTickForRestBlock(restBlockState: RestBlockState): TimerTi
 
 function App() {
   const location = useLocation();
+  const navigate = useNavigate();
   const [currentTick, setCurrentTick] = useState<TimerTick | null>(null);
   const [activeFocusSession, setActiveFocusSession] = useState<{ name: string; mode?: FocusSessionMode | null } | null>(null);
   const isOverlay = location.pathname === '/overlay';
+  const [interruption, setInterruption] = useState<ImportantInterruption | null>(null);
+  const [interruptionNow, setInterruptionNow] = useState(Date.now());
+
+  useEffect(() => {
+    if (isOverlay) return;
+    const refresh = () => { setInterruptionNow(Date.now()); void window.rhythmDesk.getInterruption().then(setInterruption).catch(() => {}); };
+    refresh();
+    const interval = setInterval(refresh, 1000);
+    return () => clearInterval(interval);
+  }, [isOverlay]);
+
+  useEffect(() => {
+    if (isOverlay) return;
+    return window.rhythmDesk.onNavigateTo(route => navigate(route));
+  }, [isOverlay, navigate]);
 
   // Keep the overlay's session name/mode current immediately when a scheduled
   // Focus Session starts or ends. Timer ticks provide a second source of truth.
@@ -295,6 +325,12 @@ function App() {
             </NavLink>
           </li>
           <li>
+            <NavLink to="/discipline" className={({ isActive }) => isActive ? 'active' : ''}>
+              <span className="nav-icon">🌙</span>
+              Discipline
+            </NavLink>
+          </li>
+          <li>
             <NavLink to="/log" className={({ isActive }) => isActive ? 'active' : ''}>
               <span className="nav-icon">📜</span>
               Activity Log
@@ -323,9 +359,15 @@ function App() {
         </div>
       </nav>
       <main className="main-content">
+        <DailyAccessCheckIn />
+        {interruption && <div className="interruption-banner" role="status">
+          <span>{interruption.reason} · temporary access: {Math.max(0, Math.ceil((interruption.endsAt - interruptionNow) / 60000))} min remaining</span>
+          {interruption.source !== 'calendar-or-planned' && <button className="btn btn-secondary" onClick={() => void window.rhythmDesk.endInterruption()}>End access and resume now</button>}
+        </div>}
         <Routes>
           <Route path="/" element={<DashboardPage tick={currentTick} />} />
           <Route path="/schedules" element={<SchedulesPage />} />
+          <Route path="/discipline" element={<DisciplinePage tick={currentTick} />} />
           <Route path="/log" element={<ActivityLogPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/help" element={<HelpPage />} />

@@ -6,9 +6,10 @@
  */
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { TimerTick, PhaseType, FocusSessionMode, DEFAULT_EXTEND_DURATION_OPTIONS, TRANSITION_ACTIVITY_EXTENSION_OPTIONS, normalizePostponeDurationOptions } from '../../shared/types';
+import { TimerTick, UndoStatus, PhaseType, FocusSessionMode, DEFAULT_EXTEND_DURATION_OPTIONS, normalizePostponeDurationOptions, normalizeTransitionExtensionOptions } from '../../shared/types';
 import { PHASE_DISPLAY_NAMES, PHASE_COLORS } from '../../shared/constants';
 import { formatDuration, formatDurationHuman } from '../../shared/timeUtils';
+import EmergencyAccess from './EmergencyAccess';
 
 // Format current time as 12-hour format with seconds (e.g., 10:42:18 PM)
 function formatCurrentTime(): string {
@@ -98,11 +99,16 @@ const PHASE_MESSAGES: Record<PhaseType, string> = {
   'stand-to-sit-transition': 'Sit down and adjust your desk',
   'short-break': 'Take a short break - stretch and rest your eyes',
   'long-break': 'Take a longer break - walk around and hydrate',
+  'mega-break': 'Take time for an extended rest',
   'custom': 'Custom activity',
   'idle': 'No active schedule',
 };
 
 function OverlayView({ tick, focusSession }: OverlayViewProps) {
+  // A paused activity does not end its focus window. Keep rendering that
+  // window even when the normal work overlay would otherwise close.
+  const focusOverlayActive = !!focusSession || tick?.focusSessionActive === true
+    || tick?.officeFocusLock?.isActive === true;
   // Current time state - updates every second
   const [currentTime, setCurrentTime] = useState(formatCurrentTime());
   // Pause reminder state
@@ -115,11 +121,24 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   const [waterCountdown, setWaterCountdown] = useState<number | null>(null);
   const waterReminderDismissedRef = useRef(false);
   // Break extend minutes from settings (use first option)
-  const [breakExtendMinutes, setBreakExtendMinutes] = useState(5);
+  const [breakExtendMinutes, setBreakExtendMinutes] = useState(2);
   // All extend options from settings
   const [extendOptions, setExtendOptions] = useState<number[]>([...DEFAULT_EXTEND_DURATION_OPTIONS]);
   // Prepone options from settings
   const [preponeOptions, setPreponeOptions] = useState<number[]>([1, 2, 5]);
+  const [undoStatus, setUndoStatus] = useState<UndoStatus | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [focusControlsExpanded, setFocusControlsExpanded] = useState(false);
+  const [focusBreaksExpanded, setFocusBreaksExpanded] = useState(false);
+  const [focusBreakMinutes, setFocusBreakMinutes] = useState('10');
+  useEffect(() => {
+    if (!focusOverlayActive) return;
+    let active = true;
+    const refresh = () => window.rhythmDesk.getUndoStatus().then(status => { if (active) setUndoStatus(status); }).catch(() => {});
+    void refresh();
+    const interval = setInterval(refresh, 1000);
+    return () => { active = false; clearInterval(interval); };
+  }, [focusOverlayActive]);
   // Update current time every second
   useEffect(() => {
     const interval = setInterval(() => {
@@ -240,7 +259,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
       // Regular Escape for pause reminder
       if (e.key === 'Escape' && pauseReminderData) {
         setPauseReminderData(null);
-        window.rhythmDesk.closeOverlay();
+        window.rhythmDesk.dismissPauseReminder();
       }
     };
     window.addEventListener('keydown', handleEmergencyEscape);
@@ -255,11 +274,11 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
         if (extOptions && extOptions.length > 0) {
           const normalized = normalizePostponeDurationOptions(extOptions, DEFAULT_EXTEND_DURATION_OPTIONS);
           setExtendOptions(normalized);
-          setBreakExtendMinutes(normalized[0]);
+          setBreakExtendMinutes(2);
         } else if (config?.generalSettings?.breakExtendMinutes) {
           const fallback = config.generalSettings.breakExtendMinutes;
           setExtendOptions([fallback]);
-          setBreakExtendMinutes(fallback);
+          setBreakExtendMinutes(2);
         }
         const prepOptions = config?.generalSettings?.preponeOptions;
         if (prepOptions && prepOptions.length > 0) {
@@ -283,20 +302,20 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   // Transitions and breaks keep their overlay open with a PAUSED badge.
   const isOverlayPhase = tick ? [
     'sit-to-stand-transition', 'stand-to-sit-transition',
-    'short-break', 'long-break'
+    'short-break', 'long-break', 'mega-break'
   ].includes(tick.currentPhase) || (tick.currentPhase === 'custom' && tick.currentStepShowOverlay) : false;
   const isPaused = tick?.isPaused;
   const isRestBlockActiveForPauseOverlay = tick?.restBlock?.isActive;
 
   useEffect(() => {
     if (isPaused && !pauseReminderData && !waterReminderActive
-        && !isRestBlockActiveForPauseOverlay && !isOverlayPhase) {
+        && !isRestBlockActiveForPauseOverlay && !isOverlayPhase && !focusOverlayActive) {
       const timer = setTimeout(() => {
         window.rhythmDesk.closeOverlay();
       }, 500); // 500ms grace for IPC events to arrive
       return () => clearTimeout(timer);
     }
-  }, [isPaused, pauseReminderData, waterReminderActive, isRestBlockActiveForPauseOverlay, isOverlayPhase]);
+  }, [isPaused, pauseReminderData, waterReminderActive, isRestBlockActiveForPauseOverlay, isOverlayPhase, focusOverlayActive]);
 
   // Phase 2: Respond to heartbeat requests from main process
   // CRITICAL: Must be before ALL early returns — if tick is null this still needs to fire
@@ -311,20 +330,19 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   // Keyboard shortcuts for overlay
   // CRITICAL: Must be before ALL early returns — hooks must always be called in the same order
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
-    if (!tick) return; // No tick data yet, ignore keys
+    if (!tick || tick.restBlock?.kind === 'discipline') return; // Away sessions only expose their own actions
     const isBreakOrTransition = [
       'sit-to-stand-transition', 'stand-to-sit-transition', 
-      'short-break', 'long-break'
+      'short-break', 'long-break', 'mega-break'
     ].includes(tick.currentPhase);
     const hasFocusSession = tick.focusSessionActive === true || !!focusSession;
     const focusMode = focusSession?.mode ?? tick.focusSessionMode ?? null;
     const strictFocus = hasFocusSession && focusMode !== 'semi-strict';
     const semiStrictFocus = hasFocusSession && focusMode === 'semi-strict';
-    const isActiveBreak = tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break';
+    const isActiveBreak = tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break' || tick.currentPhase === 'mega-break';
     const canClose = !strictFocus && !semiStrictFocus && !tick.isStrictMode && !tick.officeFocusLock.isActive;
-    const canSkip = semiStrictFocus
-      ? isActiveBreak
-      : !strictFocus && isBreakOrTransition && !(tick.noSkipEnabled ?? false) && tick.canSkipCurrentBreak !== false;
+    const canSkip = tick.canSkipPhase !== false && (semiStrictFocus ? isActiveBreak
+      : !strictFocus && isBreakOrTransition);
 
     // When pause reminder is showing, ignore all keyboard shortcuts to prevent
     // accidental resume from typing (e.g. spacebar while working). User must
@@ -354,7 +372,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
         break;
       case 'e': // E - extend break (only on breaks, not transitions)
       case 'E':
-        if (!strictFocus && !semiStrictFocus && (tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break')) {
+        if (!strictFocus && !semiStrictFocus && (tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break' || tick.currentPhase === 'mega-break')) {
           window.rhythmDesk.extendBreak(breakExtendMinutes);
         }
         break;
@@ -418,7 +436,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   }
 
   // Pause reminder overlay (can render even without tick data)
-  if (pauseReminderData) {
+  if (pauseReminderData && tick?.restBlock?.kind !== 'discipline') {
     const pausedMinutes = Math.floor((Date.now() - pauseReminderData.pausedAt) / 60000);
     // Minimum display time before dismiss is allowed (30 seconds)
     const MIN_DISPLAY_SECONDS = 30;
@@ -500,7 +518,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   }
 
   // Water reminder overlay - hydration reminder with water-themed colors
-  if (waterReminderActive) {
+  if (waterReminderActive && tick?.restBlock?.kind !== 'discipline') {
     return (
       <div className="overlay" style={{ 
         background: 'linear-gradient(135deg, #0077b6 0%, #00b4d8 50%, #90e0ef 100%)',
@@ -596,7 +614,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
 
   // Hide overlay for idle state - overlay shouldn't show during idle
   // Exception: rest blocks should still render even with no active schedule
-  if (tick.currentPhase === 'idle' && !tick.restBlock?.isActive) {
+  if (tick.currentPhase === 'idle' && !tick.restBlock?.isActive && !focusOverlayActive) {
     return <div className="overlay" style={{ backgroundColor: '#0f0f1a' }} />;
   }
 
@@ -605,10 +623,10 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   // Transitions and breaks KEEP their overlay open (they show a PAUSED badge).
   const isOverlayPhaseForRender = [
     'sit-to-stand-transition', 'stand-to-sit-transition',
-    'short-break', 'long-break'
+    'short-break', 'long-break', 'mega-break'
   ].includes(tick.currentPhase) || (tick.currentPhase === 'custom' && tick.currentStepShowOverlay);
 
-  if (tick.isPaused && !tick.restBlock?.isActive && !isOverlayPhaseForRender) {
+  if (tick.isPaused && !tick.restBlock?.isActive && !isOverlayPhaseForRender && !focusOverlayActive) {
     return <div className="overlay" style={{ backgroundColor: '#0f0f1a' }} />;
   }
 
@@ -642,10 +660,11 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
     'stand-to-sit-transition',
     'short-break',
     'long-break',
+    'mega-break',
   ].includes(tick.currentPhase) || (tick.currentPhase === 'custom' && tick.currentStepShowOverlay);
   
   const isWorkPhase = tick.currentPhase === 'sit' || tick.currentPhase === 'stand';
-  const isActiveBreakPhase = tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break';
+  const isActiveBreakPhase = tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break' || tick.currentPhase === 'mega-break';
   const isTransitionPhase = tick.currentPhase === 'sit-to-stand-transition' || tick.currentPhase === 'stand-to-sit-transition';
   const continuedActivity = tick.currentPhase === 'sit-to-stand-transition' ? 'sitting' : 'standing';
   const breakSkipCountToday = tick.breakSkipCountToday ?? 0;
@@ -660,12 +679,14 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   const transitionExtensionsToday = tick.transitionExtensionsToday ?? 0;
   const maxTransitionExtensionsPerDay = tick.maxTransitionExtensionsPerDay ?? 3;
   const transitionExtensionsLeftToday = Math.max(0, maxTransitionExtensionsPerDay - transitionExtensionsToday);
+  const transitionExtensionOptions = normalizeTransitionExtensionOptions(tick.transitionExtensionOptionsMinutes);
   const focusSessionName = focusSession?.name
     ?? tick.focusSessionName
     ?? (isOfficeFocusLockActive ? tick.officeFocusLock.label : null);
   const focusSessionRemainingMs = tick.focusSessionRemainingMs
     ?? (isOfficeFocusLockActive ? tick.officeFocusLock.remainingMs : null);
   const showNormalActions = !isStrictFocusSession && !isSemiStrictFocusSession;
+  const breakExtendOptions = [...new Set([2, ...extendOptions])].sort((a, b) => a - b);
 
   // Determine which actions to show based on phase and settings
   // Hide Done button in strict mode - user must wait for timer to complete
@@ -678,15 +699,15 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
   // - If noSkipEnabled is true, no skipping allowed at all
   // - For breaks: allowed if canSkipCurrentBreak is true (respects daily limits)
   // - For transitions: allowed only if not in strict mode
-  const showSkipButton = isStrictFocusSession
+  const showSkipButton = tick.isPostponed ? false : isStrictFocusSession
     ? false
     : isSemiStrictFocusSession
-      ? isActiveBreakPhase
-      : isTransitionOrBreak && !noSkipEnabled && (
+      ? isActiveBreakPhase && tick.canSkipPhase !== false
+      : isTransitionOrBreak && tick.canSkipPhase !== false && !noSkipEnabled && (
     (isActiveBreakPhase && tick.canSkipCurrentBreak !== false)
     || (!isActiveBreakPhase && !tick.isStrictMode)
   );
-  const showSkipPendingBreakButton = !isStrictFocusSession && tick.isPostponed && !!tick.pendingBreakPhase;
+  const showSkipPendingBreakButton = !isStrictFocusSession && tick.isPostponed && !!tick.pendingBreakPhase && tick.canSkipPhase !== false;
   // In Office Focus Lock during work phase, show stop button instead of close
   // But hide stop button if Focus Mode strict mode is enabled
   // ALWAYS show close button when paused - user should never be trapped while paused
@@ -712,19 +733,21 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
 
   // If rest block is active, show rest block overlay
   if (isRestBlockActive) {
-    const restBlockColor = '#22c55e'; // Green color for rest
+    const isDiscipline = tick.restBlock.kind === 'discipline';
+    const restBlockColor = isDiscipline ? '#a78bfa' : '#22c55e';
     return (
-      <div className="overlay">
+      <div className={`overlay${isDiscipline && tick.restBlock.isStrictMode ? ' discipline-emergency-overlay' : ''}`}>
         <div className="overlay-content">
           {/* Current Time - Clean, no label */}
           <div style={timeContainerStyle}>
             <div style={currentTimeStyle}>{currentTime}</div>
           </div>
+          {isDiscipline && <div className="text-muted">{new Date().toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</div>}
           {/* Rest Block Title */}
           <div className="overlay-schedule-name">
-            🛋️ Rest Block
+            {isDiscipline ? '🌙 Discipline Session' : '🛋️ Rest Block'}
           </div>
-          {focusSessionName && (
+          {!isDiscipline && focusSessionName && (
             <div className="overlay-focus-session-name" style={{ color: '#fb923c', marginTop: '0.35rem' }}>
               🎯 {focusSessionName}{focusSessionRemainingMs !== null ? ` · ${formatDuration(focusSessionRemainingMs)} remaining` : ''}
             </div>
@@ -742,16 +765,19 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
 
           {/* Message */}
           <div className="overlay-message">
-            Take a break and relax
+            {isDiscipline ? 'Time away from your laptop. All work schedules are on hold.' : 'Take a break and relax'}
           </div>
 
           {/* Next Activity Info - what resumes when rest block ends */}
-          {tick.currentPhase !== 'idle' && (
+          {!isDiscipline && tick.currentPhase !== 'idle' && (
             <div className="overlay-postpone-info" style={{ marginTop: '0.5rem' }}>
               Next: {phaseName}
             </div>
           )}
 
+          {isDiscipline && tick.restBlock.endsAt && <div className="text-muted">
+            Until {new Date(tick.restBlock.endsAt).toLocaleString()} · {tick.restBlock.isStrictMode ? 'Strict' : 'Non-strict'}
+          </div>}
           {/* Progress Bar */}
           <div style={{ width: '60%', margin: '1rem auto' }}>
             <div style={{ height: '8px', backgroundColor: 'rgba(34, 197, 94, 0.2)', borderRadius: '4px', overflow: 'hidden' }}>
@@ -773,15 +799,94 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
                 borderRadius: '8px',
                 color: '#ef4444'
               }}>
-                🔒 Strict Mode - Cannot end early
+                🔒 Strict Mode{isDiscipline ? ' · Emergency access below' : ' - Cannot end early'}
               </div>
             ) : (
               <button className="btn btn-success" onClick={handleStopRestBlock}>
-                End Rest
+                {isDiscipline ? 'End This Session Early' : 'End Rest'}
               </button>
             )}
           </div>
+          {isDiscipline && tick.restBlock.isStrictMode && <EmergencyAccess />}
         </div>
+      </div>
+    );
+  }
+
+  if (focusOverlayActive) {
+    const canAdjust = !tick.isWaitingForNextActivity && (isWorkPhase || isActiveBreakPhase || tick.currentPhase === 'custom');
+    const canRestart = tick.currentPhase !== 'idle' && !tick.isWaitingForNextActivity
+      && !isTransitionPhase && !(isActiveBreakPhase && tick.isStrictMode);
+    const canSkip = tick.canSkipPhase !== false;
+    const canTakeBreak = (isWorkPhase || (isTransitionPhase && !tick.isStrictMode))
+      && !tick.isPaused && !tick.isWaitingForNextActivity;
+    const customBreakMinutes = Number(focusBreakMinutes);
+    const run = async (action: () => Promise<unknown>) => {
+      try {
+        setActionError(null);
+        const result = await action();
+        if (result === false) setActionError('This action is not available for the current activity.');
+        else if (result && typeof result === 'object' && 'success' in result && result.success === false) {
+          setActionError('message' in result && typeof result.message === 'string' ? result.message : 'This action is not available.');
+        }
+        setUndoStatus(await window.rhythmDesk.getUndoStatus());
+      } catch {
+        setActionError('Could not perform this action. Please try again.');
+      }
+    };
+    return (
+      <div className="overlay focus-overlay">
+        <div className="overlay-content focus-overlay-stage">
+          <div style={timeContainerStyle}><div style={currentTimeStyle} className="focus-original-clock">{currentTime}</div></div>
+          <div className="overlay-schedule-name">{tick.scheduleName}</div>
+          <div className="overlay-focus-session-name focus-session-label">
+            🎯 {focusSessionName || 'Focus Mode'}{focusSessionRemainingMs !== null ? ` · ${formatDuration(focusSessionRemainingMs)} remaining` : ''}
+          </div>
+          <div className="overlay-phase" style={{ color: phaseColor }}>{phaseName}</div>
+          <div className="overlay-timer" style={{ color: phaseColor }}>{formatDuration(tick.phaseRemainingMs)}</div>
+          <div className="overlay-message">{message}</div>
+          <div className="focus-next-activity">Next: {nextPhaseName}</div>
+          {tick.isPaused && <div className="status-badge status-paused">⏸ Paused</div>}
+          {tick.isPostponed && <div className="focus-next-activity">Pending {tick.pendingBreakPhase ? (PHASE_DISPLAY_NAMES[tick.pendingBreakPhase] || tick.pendingBreakPhase) : 'break'} in {formatDuration(tick.pendingBreakInMs)}</div>}
+        </div>
+        <section className="focus-controls" aria-label="Activity controls">
+          <div className="focus-controls-label">Activity controls <span>· Focus remains locked</span></div>
+          <div className="focus-control-row focus-primary-actions">
+            {tick.isPaused ? <button className="btn btn-success" onClick={() => void run(() => window.rhythmDesk.resume())}>▶ Resume</button>
+              : <button className="btn btn-secondary" disabled={tick.currentPhase === 'idle'} onClick={() => void run(() => window.rhythmDesk.pause())}>⏸ Pause</button>}
+            <button className="btn btn-secondary" disabled={!canRestart} onClick={() => void run(() => window.rhythmDesk.restartCurrentActivity())}>↻ Restart</button>
+            {tick.isWaitingForNextActivity && <button className="btn btn-success" onClick={() => void run(() => window.rhythmDesk.startNextActivity())}>▶ Start next activity</button>}
+            {tick.currentPhase !== 'idle' && <button className="btn btn-secondary" disabled={!canSkip} onClick={() => void run(() => window.rhythmDesk.skipPhase())}>{tick.isPostponed ? 'Skip pending break' : 'Skip'}</button>}
+            {tick.isPostponed && <button className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.triggerPendingBreakNow())}>Take pending break</button>}
+            {isTransitionOrBreak && !tick.isStrictMode && !tick.isWaitingForNextActivity && <button className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.completePhase())}>✓ Done</button>}
+            {canTakeBreak && <button className="btn btn-secondary" aria-expanded={focusBreaksExpanded} onClick={() => setFocusBreaksExpanded(value => !value)}>☕ Breaks {focusBreaksExpanded ? '▴' : '▾'}</button>}
+            {(tick.scheduleId || (isOfficeFocusLockActive && !tick.officeFocusLock.isStrictMode)) && <button className="btn btn-secondary" aria-expanded={focusControlsExpanded} onClick={() => setFocusControlsExpanded(value => !value)}>More {focusControlsExpanded ? '▴' : '▾'}</button>}
+            {undoStatus && <button className="btn btn-success" onClick={() => void run(() => window.rhythmDesk.undoLastAction())}>↶ Undo {undoStatus.label}</button>}
+          </div>
+          {canAdjust && <div className="focus-control-row"><span>Adjust</span>
+            {(isActiveBreakPhase ? breakExtendOptions : extendOptions).map(m => <button key={`extend-${m}`} className="btn btn-secondary focus-increase" onClick={() => void run(() => window.rhythmDesk.extendBreak(m))}>+{formatPostponeMinutes(m)}</button>)}
+            {preponeOptions.map(m => <button key={`reduce-${m}`} className="btn btn-secondary focus-reduce" disabled={tick.isPaused || tick.phaseRemainingMs < m * 60000 + 30000} onClick={() => void run(() => window.rhythmDesk.preponePhase(m))}>−{formatPostponeMinutes(m)}</button>)}
+            {tick.phaseTotalMs !== tick.phaseOriginalDurationMs && <button className="btn btn-secondary" disabled={tick.isPaused} onClick={() => void run(() => window.rhythmDesk.resetPhaseDuration())}>Reset time</button>}
+          </div>}
+          {isTransitionPhase && !tick.isPaused && tick.transitionExtensionEnabled && <div className="focus-control-row"><span>Stay {continuedActivity}</span>{transitionExtensionOptions.map(m => <button key={m} className="btn btn-secondary focus-increase" disabled={transitionExtensionsLeftToday <= 0} onClick={() => void run(() => window.rhythmDesk.deferTransition(m))}>+{formatPostponeMinutes(m)}</button>)}</div>}
+          {tick.canPostpone && <div className="focus-control-row"><span>Postpone</span>{tick.postponeOptions.map(m => <button key={m} className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.postpone(m))}>{formatPostponeMinutes(m)}</button>)}</div>}
+          {canTakeBreak && focusBreaksExpanded && <div className="focus-control-row"><span>Break</span>
+            <button className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.startAdHocBreak(tick.configuredDurations.shortBreakDurationMinutes || 5))}>Short · {tick.configuredDurations.shortBreakDurationMinutes || 5}m</button>
+            <button className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.startAdHocBreak(tick.configuredDurations.longBreakDurationMinutes || 15))}>Long · {tick.configuredDurations.longBreakDurationMinutes || 15}m</button>
+            {[10, 20].map(m => <button key={m} className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.startAdHocBreak(m))}>{m}m</button>)}
+            <label className="focus-custom-break">Custom <input aria-label="Custom break minutes" type="number" min="1" max="1440" value={focusBreakMinutes} onChange={e => setFocusBreakMinutes(e.target.value)} /> min</label>
+            <button className="btn btn-secondary" disabled={!Number.isFinite(customBreakMinutes) || customBreakMinutes < 1 || customBreakMinutes > 1440} onClick={() => void run(() => window.rhythmDesk.startAdHocBreak(customBreakMinutes))}>Start break</button>
+          </div>}
+          {focusControlsExpanded && <div className="focus-control-row focus-more-actions">
+            {tick.scheduleMode === 'flow-based' && <><button className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.shuffleFlow())}>🔀 Shuffle</button><button className="btn btn-secondary" onClick={() => void run(() => window.rhythmDesk.reverseFlow())}>↩ Reverse</button></>}
+            {tick.scheduleId && <><button className="btn btn-secondary" disabled={tick.canResetSession === false} title={tick.canResetSession === false ? 'Complete or resolve any active or pending break first' : 'Reset session and break progress'} onClick={() => void run(() => window.rhythmDesk.resetSession())}>Reset session</button>
+            <button className="btn btn-secondary" title="Resets today's counts, skip and postpone limits, and break progress" onClick={() => void run(() => window.rhythmDesk.resetTodayCounters())}>Reset counters &amp; limits</button></>}
+            {isOfficeFocusLockActive && !tick.officeFocusLock.isStrictMode && <button className="btn btn-secondary" onClick={handleStopOfficeFocusLock}>Stop Focus Mode</button>}
+          </div>}
+          {tick.isFlowStale && <div className="focus-control-row"><span>Flow order changed</span><button className="btn btn-secondary" disabled={tick.canResetSession === false} title="Complete or resolve any active or pending break first" onClick={() => void run(() => window.rhythmDesk.applyFlowOrder())}>Apply flow order</button></div>}
+          {actionError && <div role="alert" className="focus-action-error">{actionError}</div>}
+          <EmergencyAccess editable={!isOfficeFocusLockActive} />
+        </section>
       </div>
     );
   }
@@ -826,7 +931,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
             </button>
           )}
 
-          {showNormalActions && isTransitionPhase && !tick.isPaused && (
+          {showNormalActions && isTransitionPhase && !tick.isPaused && tick.transitionExtensionEnabled && (
             <div className="overlay-transition-deferral">
               <div className="overlay-transition-deferral-row">
                 <span style={{ color: 'var(--text-secondary)', fontSize: '1rem' }}>
@@ -834,8 +939,8 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
                 </span>
               <CompactDurationActions
                 className="overlay-transition-duration-actions"
-                options={TRANSITION_ACTIVITY_EXTENSION_OPTIONS}
-                visibleCount={TRANSITION_ACTIVITY_EXTENSION_OPTIONS.length}
+                options={transitionExtensionOptions}
+                visibleCount={transitionExtensionOptions.length}
                 onSelect={(minutes) => window.rhythmDesk.deferTransition(minutes)}
                 title={(minutes) => `Continue ${continuedActivity} for ${minutes} more minutes before ${nextPhaseName}`}
                 disabled={transitionExtensionsLeftToday <= 0}
@@ -870,7 +975,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
           {/* Extend buttons — always visible, can be used multiple times */}
           {showNormalActions && isActiveBreakPhase && extendOptions.length > 0 && (
             <CompactDurationActions
-              options={extendOptions}
+              options={breakExtendOptions}
               onSelect={(minutes) => window.rhythmDesk.extendBreak(minutes)}
               title={(minutes) => `Extend this break by ${minutes} minutes`}
               style={{ backgroundColor: 'rgba(59,130,246,0.15)', borderColor: 'rgba(59,130,246,0.3)', color: '#3b82f6' }}
@@ -935,7 +1040,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
             </button>
           )}
 
-          {showNormalActions && allowPause && tick.isPaused && (
+          {tick.isPaused && (focusOverlayActive || (showNormalActions && allowPause)) && (
             <button className="btn btn-success" onClick={handleResume} style={{
               backgroundColor: 'rgba(34, 197, 94, 0.2)',
               borderColor: 'rgba(34, 197, 94, 0.3)',
@@ -964,7 +1069,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
             {noSkipEnabled
               ? '🚫 Skip not allowed (disabled in schedule settings)'
               : tick.canSkipCurrentBreak === false
-                ? `Break skip limit reached for today (${breakSkipCountToday}/${maxBreakSkipsPerDay})`
+                ? `Break skipping is disabled or the daily limit has been reached (${breakSkipCountToday}/${maxBreakSkipsPerDay} used)`
                 : `Break skips left today: ${breakSkipsLeftToday} (${breakSkipCountToday}/${maxBreakSkipsPerDay} used)`}
           </div>
         )}
@@ -981,7 +1086,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
           return (
             <div className="overlay-postpone-info" style={{ marginTop: '1.5rem' }}>
               <p style={{ marginBottom: '0.6rem' }}>
-                Postpone{!isSemiStrictFocusSession && <span style={{ color: 'var(--text-secondary)', fontSize: '0.9em' }}> ({tick.maxPostponesPerDay - tick.postponeCountToday} remaining today)</span>}
+                Postpone{!isSemiStrictFocusSession && <span style={{ color: 'var(--text-secondary)', fontSize: '0.9em' }}> ({Math.max(0, tick.maxPostponesPerDay - tick.currentBreakPostponeCountToday)} remaining for this break today)</span>}
               </p>
               <CompactDurationActions
                 options={opts}
@@ -1006,7 +1111,7 @@ function OverlayView({ tick, focusSession }: OverlayViewProps) {
         )}
         {tick.isPostponed && (
           <div className="status-badge status-paused" style={{ marginTop: '1rem' }}>
-            ⏳ Pending {tick.pendingBreakPhase ? (PHASE_DISPLAY_NAMES[tick.pendingBreakPhase] || tick.pendingBreakPhase) : 'break'} in {tick.pendingBreakInMs > 60 * 60 * 1000 ? formatDurationHuman(tick.pendingBreakInMs) : formatDuration(tick.pendingBreakInMs)}
+            ⏳ Pending {tick.pendingBreakPhase === 'mega-break' ? tick.breakProgress.megaBreakName : tick.pendingBreakPhase ? (PHASE_DISPLAY_NAMES[tick.pendingBreakPhase] || tick.pendingBreakPhase) : 'break'} in {tick.pendingBreakInMs > 60 * 60 * 1000 ? formatDurationHuman(tick.pendingBreakInMs) : formatDuration(tick.pendingBreakInMs)}
           </div>
         )}
       </div>

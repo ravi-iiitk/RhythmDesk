@@ -91,6 +91,10 @@ export function DevDiagnostics({ tick, isVisible = true, overlayActive = false }
               label="longBreak" 
               value={`${formatMs(tick.breakProgress?.workTimeSinceLongBreakMs || 0)} / ${formatMs((tick.breakProgress?.longBreakEveryMinutes || 0) * 60000)}`} 
             />
+            {tick.breakProgress?.megaBreakEnabled && (
+              <DiagRow label="megaBreak"
+                value={`${formatMs(tick.breakProgress.workTimeSinceMegaBreakMs)} / ${formatMs(tick.breakProgress.megaBreakEveryMinutes * 60000)}`} />
+            )}
           </div>
           
           <div style={styles.section}>

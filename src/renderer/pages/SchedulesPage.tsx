@@ -8,6 +8,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Schedule } from '../../shared/types';
 import { DAY_SHORT_LABELS } from '../../shared/constants';
 import ScheduleForm from '../components/ScheduleForm';
+import { useSearchParams } from 'react-router-dom';
 
 function SchedulesPage() {
   const [schedules, setSchedules] = useState<Schedule[]>([]);
@@ -18,10 +19,20 @@ function SchedulesPage() {
   const [isCopying, setIsCopying] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [saveMessage, setSaveMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
 
   useEffect(() => {
     loadSchedules();
   }, []);
+
+  useEffect(() => {
+    const editId = searchParams.get('edit');
+    const schedule = schedules.find(item => item.id === editId);
+    if (!schedule) return;
+    setEditingSchedule(schedule);
+    setShowForm(true);
+    setSearchParams({}, { replace: true });
+  }, [schedules, searchParams, setSearchParams]);
   
   // Auto-hide save message after 3 seconds
   useEffect(() => {

@@ -3,7 +3,7 @@
  * Validates schedule and configuration data
  */
 
-import { Schedule, TransitionConfig, BreakConfig, MAX_DAILY_ACTION_COUNT, MAX_TRANSITION_EXTENSIONS_PER_DAY } from '../shared/types';
+import { Schedule, TransitionConfig, BreakConfig, MEGA_BREAK_DURATION_TILES, MAX_DAILY_ACTION_COUNT, MAX_TRANSITION_EXTENSIONS_PER_DAY } from '../shared/types';
 
 export interface ValidationError {
   field: string;
@@ -278,6 +278,16 @@ export function validateSchedule(schedule: Partial<Schedule>): ValidationResult 
   if (schedule.longBreak) {
     const shortBreakEvery = schedule.shortBreak?.enabled ? schedule.shortBreak.everyMinutes : null;
     validateBreakConfig(schedule.longBreak, 'longBreak', cycleMinutes, shortBreakEvery, true, errors);
+  }
+
+  if (schedule.megaBreak?.enabled) {
+    validateBreakConfig(schedule.megaBreak, 'megaBreak', cycleMinutes, null, true, errors);
+    if (!schedule.megaBreak.name?.trim() || schedule.megaBreak.name.trim().length > 50) {
+      errors.push({ field: 'megaBreak.name', message: 'Mega break name must be 1 to 50 characters' });
+    }
+    if (!MEGA_BREAK_DURATION_TILES.includes(schedule.megaBreak.durationMinutes as (typeof MEGA_BREAK_DURATION_TILES)[number])) {
+      errors.push({ field: 'megaBreak.durationMinutes', message: 'Choose a Mega Break duration tile (5 to 60 minutes)' });
+    }
   }
 
   // Legacy field validation (for backward compatibility during migration)

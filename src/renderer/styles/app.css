@@ -196,6 +196,7 @@ body {
 .phase-transition { color: var(--accent-amber); }
 .phase-short-break { color: var(--accent-purple); }
 .phase-long-break { color: var(--accent-pink); }
+.phase-mega-break { color: #14b8a6; }
 .phase-idle { color: var(--text-muted); }
 
 /* Progress Bar */
@@ -276,6 +277,21 @@ body {
 .form-group {
   margin-bottom: 1.25rem;
 }
+
+.schedule-option-group {
+  margin: 0.85rem 0 1.25rem;
+  padding: 1rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  background: var(--bg-secondary);
+}
+.schedule-option-group h4 { margin: 0 0 0.7rem; color: var(--text-primary); }
+.schedule-option-group > .form-checkbox { margin-bottom: 0.65rem; }
+.schedule-option-group > .form-label { margin-top: 0.7rem; }
+.schedule-option-group .form-group:last-child { margin-bottom: 0; }
+.dependent-settings { margin: 0; padding: 0; border: 0; min-width: 0; }
+.dependent-settings:disabled { opacity: 0.55; }
+.dependent-settings:disabled input, .dependent-settings:disabled button, input:disabled { cursor: not-allowed; }
 
 .form-label {
   display: block;
@@ -429,6 +445,50 @@ body {
   padding: 2rem;
 }
 
+.focus-overlay {
+  display: grid;
+  grid-template-rows: minmax(min-content, 1fr) auto;
+  justify-items: center;
+  align-items: center;
+  overflow-y: auto;
+  padding: 1rem 1.5rem 3.25rem;
+}
+
+.focus-overlay-stage {
+  align-self: center;
+  width: 100%;
+  max-width: 900px;
+  padding: 1rem;
+}
+
+.focus-session-label { color: #fb923c; margin: 0.35rem 0 0.7rem; }
+.focus-next-activity { color: var(--text-muted); margin: 0.4rem 0; }
+.focus-overlay-stage .overlay-message { margin-bottom: 0.5rem; }
+.focus-controls { width: min(100%, 1100px); padding: 0.7rem 1rem; border-top: 1px solid rgba(148, 163, 184, 0.24); text-align: center; }
+.focus-controls-label { color: #cbd5e1; font-size: 0.8rem; font-weight: 600; }
+.focus-controls-label span, .focus-control-row > span { color: var(--text-muted); font-weight: 400; }
+.focus-control-row { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
+.focus-control-row > span { font-size: 0.85rem; margin-right: 0.2rem; }
+.focus-control-row .btn { padding: 0.42rem 0.7rem; font-size: 0.88rem; }
+.focus-control-row .focus-increase { color: #60a5fa; border-color: rgba(59, 130, 246, 0.35); }
+.focus-control-row .focus-reduce { color: #f87171; border-color: rgba(239, 68, 68, 0.35); }
+.focus-custom-break { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--text-muted); font-size: 0.85rem; }
+.focus-custom-break input { width: 4rem; padding: 0.3rem; background: var(--bg-primary); color: var(--text-primary); border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 4px; }
+.focus-action-error { color: #fca5a5; margin-top: 0.5rem; }
+
+.discipline-emergency-overlay { overflow-y: auto; justify-content: safe center; }
+.discipline-emergency-overlay .overlay-content { margin: auto; }
+.emergency-access-link, .emergency-cancel { background: none; border: 0; color: #cbd5e1; text-decoration: underline; cursor: pointer; font-size: 0.85rem; padding: 0.45rem; }
+.emergency-access-link { position: fixed; right: 1.25rem; bottom: 1rem; z-index: 10000; padding: 0.55rem 0.75rem; border-radius: 6px; background: #252b3d; }
+.interruption-access-link { position: fixed; left: 1.25rem; bottom: 1rem; z-index: 10000; padding: 0.55rem 0.75rem; border: 1px solid #94a3b8; border-radius: 6px; background: #252b3d; color: #f8fafc; cursor: pointer; }
+.emergency-access label { display: block; margin: 0.8rem 0; }
+.emergency-access select, .emergency-access input[type=number] { padding: 0.45rem; border-radius: 5px; color: #f8fafc; background: #374151; border: 1px solid #64748b; }
+.interruption-banner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.8rem 1rem; margin-bottom: 1rem; border: 1px solid #d6a534; border-radius: 8px; background: #40351c; color: #fff2ce; }
+.emergency-access { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 10001; width: min(520px, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow-y: auto; padding: 1rem; border: 1px solid rgba(251, 191, 36, 0.4); border-radius: 10px; background: #252b3d; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.65); text-align: center; color: #e2e8f0; font-size: 0.9rem; }
+.emergency-access p { margin: 0.4rem 0 0.65rem; color: #cbd5e1; line-height: 1.35; font-size: 0.85rem; }
+.emergency-access .emergency-hold, .emergency-access .btn { padding: 0.5rem 0.8rem; font-size: 0.9rem; }
+.emergency-hold { touch-action: none; user-select: none; }
+.emergency-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; }
 .overlay-schedule-name {
   font-size: 1.75rem;
   color: var(--text-secondary);
@@ -663,3 +723,16 @@ body {
 .justify-between { justify-content: space-between; }
 .gap-1 { gap: 0.5rem; }
 .gap-2 { gap: 1rem; }
+
+.discipline-form { display: grid; gap: 1rem; }
+.discipline-form .form-label { display: grid; gap: 0.5rem; }
+.discipline-days { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0; }
+.emergency-challenge { text-align: left; margin: 1rem 0; }
+.emergency-question-progress { color: #fbbf24; font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+.emergency-access .emergency-question { color: #f8fafc; font-size: 1.05rem; line-height: 1.5; margin: 0.5rem 0 0.9rem; }
+.emergency-answer-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.emergency-answer-label { width: 100%; color: #cbd5e1; font-size: 0.85rem; }
+.emergency-answer-row input { flex: 1 1 150px; min-width: 0; padding: 0.55rem 0.65rem; border: 1px solid #64748b; border-radius: 6px; background: #111827; color: #f8fafc; font-size: 1rem; }
+.emergency-generation-error { position: fixed; right: 1rem; bottom: 4rem; z-index: 10001; color: #fff; background: #7f1d1d; padding: 0.75rem; border-radius: 6px; }
+.discipline-dismissed-notice { margin: 0.8rem 0; padding: 0.8rem 1rem; border: 1px solid rgba(251,191,36,0.45); border-radius: 8px; background: rgba(251,191,36,0.08); }
+.discipline-dismissed-notice p { color: #fde68a; margin: 0 0 0.5rem; }

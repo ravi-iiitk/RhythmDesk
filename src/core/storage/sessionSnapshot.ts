@@ -20,6 +20,7 @@ import {
   PostponeCountsToday,
   INITIAL_SESSION_STATE,
   INITIAL_POSTPONE_COUNTS,
+  INITIAL_BREAK_SKIP_COUNTS,
 } from '../../shared/types';
 import logger from '../logger';
 
@@ -50,6 +51,7 @@ function migrateSessionState(state: Partial<SessionState>): SessionState {
     standToSitTransition: 0,
     shortBreak: 0,
     longBreak: 0,
+    megaBreak: 0,
   };
 
   return {
@@ -63,8 +65,10 @@ function migrateSessionState(state: Partial<SessionState>): SessionState {
     cumulativeWorkTimeMs: state.cumulativeWorkTimeMs ?? 0,
     lastShortBreakAtWorkTimeMs: state.lastShortBreakAtWorkTimeMs ?? 0,
     lastLongBreakAtWorkTimeMs: state.lastLongBreakAtWorkTimeMs ?? 0,
+    lastMegaBreakAtWorkTimeMs: state.lastMegaBreakAtWorkTimeMs ?? 0,
     shortBreakCountToday: state.shortBreakCountToday ?? 0,
     longBreakCountToday: state.longBreakCountToday ?? 0,
+    megaBreakCountToday: state.megaBreakCountToday ?? 0,
     breakCountResetDate: state.breakCountResetDate ?? new Date().toISOString().split('T')[0],
     interruptedPhase: state.interruptedPhase ?? null,
     interruptedPhaseRemainingMs: state.interruptedPhaseRemainingMs ?? 0,
@@ -72,7 +76,8 @@ function migrateSessionState(state: Partial<SessionState>): SessionState {
     transitionExtensionsToday: state.transitionExtensionsToday ?? 0,
     transitionExtensionsResetDate: state.transitionExtensionsResetDate ?? new Date().toISOString().split('T')[0],
     interruptedFlowIndex: state.interruptedFlowIndex,
-    postponeCountsToday,
+    postponeCountsToday: { ...INITIAL_POSTPONE_COUNTS, ...postponeCountsToday },
+    breakSkipCountsToday: { ...INITIAL_BREAK_SKIP_COUNTS, ...state.breakSkipCountsToday },
     postponeResetDate: state.postponeResetDate ?? new Date().toISOString().split('T')[0],
     isWaitingForNextActivity: state.isWaitingForNextActivity ?? false,
     waitingNextPhase: state.waitingNextPhase ?? null,

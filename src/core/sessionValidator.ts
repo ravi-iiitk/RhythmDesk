@@ -81,7 +81,7 @@ export function validateSessionState(
     && state.interruptedFlowIndex === state.currentFlowStepIndex;
 
   // Invariant 2: Flow index-phase consistency (not during long breaks or interrupted short breaks)
-  if (isFlowBasedSchedule(schedule) && state.currentPhase !== 'long-break' && !shortBreakInterrupt) {
+  if (isFlowBasedSchedule(schedule) && state.currentPhase !== 'long-break' && state.currentPhase !== 'mega-break' && !shortBreakInterrupt) {
     const flowSteps = schedule.flowSteps!;
     const index = state.currentFlowStepIndex ?? 0;
     if (index >= 0 && index < flowSteps.length) {
@@ -173,7 +173,10 @@ export function normalizeSessionState(
     const flowSteps = schedule.flowSteps!;
     
     // Fix undefined index
-    if (newState.currentFlowStepIndex === undefined) {
+    if (newState.currentFlowStepIndex === undefined && (newState.currentPhase === 'long-break' || newState.currentPhase === 'mega-break')) {
+      newState.currentFlowStepIndex = findFirstWorkPhaseIndex(flowSteps);
+      changes.push('Restored flow index for rule-based break interrupt');
+    } else if (newState.currentFlowStepIndex === undefined) {
       const correctIndex = findPhaseIndex(flowSteps, newState.currentPhase);
       if (correctIndex !== -1) {
         newState.currentFlowStepIndex = correctIndex;
@@ -200,7 +203,7 @@ export function normalizeSessionState(
       && newState.interruptedFlowIndex === newState.currentFlowStepIndex;
 
     // Fix flow desync unless the phase is a long break or interrupted short break.
-    if (newState.currentPhase !== 'long-break' && !shortBreakInterrupt) {
+    if (newState.currentPhase !== 'long-break' && newState.currentPhase !== 'mega-break' && !shortBreakInterrupt) {
       const expectedPhase = flowSteps[newState.currentFlowStepIndex].type;
       if (expectedPhase !== newState.currentPhase) {
         // Try to find correct index for current phase

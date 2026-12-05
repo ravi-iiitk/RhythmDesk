@@ -1,3 +1,4 @@
+import { withTwoMinutePostpone } from '../shared/types';
 /**
  * RhythmDesk Overlay Policy Engine
  * 
@@ -7,7 +8,7 @@
  * This removes duplicate overlay logic scattered across windowManager and timerEngine.
  */
 
-import { PhaseType, Schedule, BreakType, FlowStep, FocusSessionMode, boundedDailyActionLimit, normalizePostponeDurationOptions } from '../shared/types';
+import { PhaseType, Schedule, BreakType, BreakConfig, FlowStep, FocusSessionMode, boundedDailyActionLimit } from '../shared/types';
 import { OfficeFocusLockState } from '../shared/types';
 
 /**
@@ -52,6 +53,8 @@ export function phaseToBreakType(phase: PhaseType): BreakType | null {
       return 'shortBreak';
     case 'long-break':
       return 'longBreak';
+    case 'mega-break':
+      return 'megaBreak';
     default:
       return null;
   }
@@ -73,7 +76,8 @@ export function isBreakOrTransitionPhase(phase: PhaseType, flowStep?: FlowStep):
     phase === 'sit-to-stand-transition' ||
     phase === 'stand-to-sit-transition' ||
     phase === 'short-break' ||
-    phase === 'long-break'
+    phase === 'long-break' ||
+    phase === 'mega-break'
   ) return true;
   if (phase === 'custom' && flowStep?.showOverlay) return true;
   return false;
@@ -92,6 +96,8 @@ function getPhaseConfig(schedule: Schedule, phase: PhaseType) {
       return schedule.shortBreak;
     case 'long-break':
       return schedule.longBreak;
+    case 'mega-break':
+      return schedule.megaBreak ?? null;
     default:
       return null;
   }
@@ -265,8 +271,10 @@ export function getOverlayPolicy(input: OverlayPolicyInput): OverlayPolicy {
       ? !isTransition && focusPostponeOptions.length > 0
       : phaseConfig.allowPostpone && !focusLockActive,
     allowClose: !strictMode,
-    allowSkip: !strictMode,
-    postponeOptions: semiStrictFocus ? focusPostponeOptions : phaseConfig.postponeOptionsMinutes,
+    allowSkip: isTransition
+      ? !schedule.noSkipEnabled && !phaseConfig.strictModeEnabled
+      : (phaseConfig as BreakConfig).allowSkip !== false,
+    postponeOptions: withTwoMinutePostpone(semiStrictFocus ? focusPostponeOptions : phaseConfig.postponeOptionsMinutes),
     maxPostpones: phaseConfig.maxPostponesPerDay,
   };
 }
@@ -297,6 +305,8 @@ export function getMaxPostponesForBreakType(
     return boundedDailyActionLimit(schedule.shortBreak.maxPostponesPerDay);
     case 'longBreak':
     return boundedDailyActionLimit(schedule.longBreak.maxPostponesPerDay);
+    case 'megaBreak':
+    return boundedDailyActionLimit(schedule.megaBreak?.maxPostponesPerDay);
     default:
       return 0;
   }
@@ -313,13 +323,15 @@ export function getPostponeOptionsForBreakType(
 
   switch (breakType) {
     case 'sitToStandTransition':
-      return normalizePostponeDurationOptions(schedule.transitions.sitToStand.postponeOptionsMinutes);
+      return withTwoMinutePostpone(schedule.transitions.sitToStand.postponeOptionsMinutes);
     case 'standToSitTransition':
-      return normalizePostponeDurationOptions(schedule.transitions.standToSit.postponeOptionsMinutes);
+      return withTwoMinutePostpone(schedule.transitions.standToSit.postponeOptionsMinutes);
     case 'shortBreak':
-      return normalizePostponeDurationOptions(schedule.shortBreak.postponeOptionsMinutes);
+      return withTwoMinutePostpone(schedule.shortBreak.postponeOptionsMinutes);
     case 'longBreak':
-      return normalizePostponeDurationOptions(schedule.longBreak.postponeOptionsMinutes);
+      return withTwoMinutePostpone(schedule.longBreak.postponeOptionsMinutes);
+    case 'megaBreak':
+      return withTwoMinutePostpone(schedule.megaBreak?.postponeOptionsMinutes);
     default:
       return [];
   }

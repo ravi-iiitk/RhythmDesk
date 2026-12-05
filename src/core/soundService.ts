@@ -182,7 +182,7 @@ class SoundService {
       return;
     }
 
-    const volume = (soundConfig?.volume ?? settings.soundVolume ?? 50) / 100;
+    const volume = (settings.soundVolume ?? soundConfig?.volume ?? 50) / 100;
     
     try {
       await this.playSoundFile(eventConfig.file, volume);

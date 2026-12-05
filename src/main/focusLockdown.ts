@@ -24,6 +24,8 @@ import { getIdleDetector } from '../core/idleDetector';
 import { getOfficeFocusLockService } from '../core/officeFocusLockService';
 import { getRestBlockService } from '../core/restBlockService';
 import { FocusLockdownSource, FocusLockdownState } from '../shared/types';
+import { buildFocusGuardianScript, quoteSystemdArgument } from './focusGuardian';
+import { importantInterruption } from '../core/importantInterruption';
 
 let focusStealInterval: NodeJS.Timeout | null = null;
 let isLockdownActive = false;
@@ -45,6 +47,7 @@ export interface FocusLockdownOptions {
 // ---------------------------------------------------------------------------
 
 export function enterFocusLockdown(mainWindow: BrowserWindow, options: FocusLockdownOptions = {}): void {
+  if (importantInterruption.get()) return;
   if (isLockdownActive) return;
   isLockdownActive = true;
   guardianManagedForCurrentLock = options.manageGuardian !== false;
@@ -222,7 +225,8 @@ export function startQuickFocusLockdown(durationMinutes: number, mainWindow: Bro
   logger.info('FocusLockdown', 'Quick focus session started', { durationMinutes, endsAtMs });
 
   setTimeout(() => {
-    if (isLockdownActive && getFocusLockdownState().source === 'quick') {
+    if (isLockdownActive && getFocusLockdownState().source === 'quick'
+      && timerEngine.getState().activeFocusSessionId === quickSessionId) {
       logger.info('FocusLockdown', 'Quick focus session elapsed — releasing lockdown', { durationMinutes });
       exitFocusLockdown(mainWindow);
       timerEngine.clearFocusSessionState();
@@ -308,6 +312,8 @@ function enableSystemdGuardian(): void {
     const execPath = process.execPath;
     const serviceDir = getSystemdUserDir();
     fs.mkdirSync(serviceDir, { recursive: true });
+    const guardianPath = path.join(serviceDir, 'rhythmdesk-focus-guardian.sh');
+    fs.writeFileSync(guardianPath, buildFocusGuardianScript(execPath), { encoding: 'utf8', mode: 0o700 });
 
     const serviceContent = [
       '[Unit]',
@@ -316,7 +322,10 @@ function enableSystemdGuardian(): void {
       '',
       '[Service]',
       'Type=simple',
-      `ExecStart=${execPath}`,
+      `ExecStart=/bin/sh ${quoteSystemdArgument(guardianPath)}`,
+      // Stopping the monitor when focus expires must not kill the app that
+      // it recovered. The desktop application has an independent lifetime.
+      'KillMode=process',
       'Restart=always',
       'RestartSec=2',
       `Environment=DISPLAY=${process.env.DISPLAY ?? ':0'}`,

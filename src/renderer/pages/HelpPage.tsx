@@ -37,7 +37,7 @@ export const KEYBOARD_SHORTCUTS = {
     { keys: 'P', action: 'Prepone/reduce time (-X minutes, shortens current phase)', context: 'Overlay' },
     { keys: 'Escape', action: 'Close overlay (if not strict mode)', context: 'Overlay' },
     { keys: 'Ctrl+Shift+Escape', action: '🚨 Emergency close (works even in strict mode)', context: 'Overlay' },
-    { keys: '1-5', action: 'Postpone break (1=5min, 2=10min, etc.)', context: 'Overlay' },
+    { keys: '1-5', action: 'Postpone break using the displayed numbered durations', context: 'Overlay' },
   ],
   navigation: [
     { keys: 'Alt+1', action: 'Go to Dashboard', context: 'App' },
@@ -112,6 +112,12 @@ function HelpPage() {
       </p>
 
       {/* ==================== GETTING STARTED ==================== */}
+      <Section title="Discipline sessions" icon="🌙">
+        <p>Open <strong>Discipline</strong> to schedule time away for sleep, family, or personal activities. Choose weekdays (none means every day) or specific dates. An end time earlier than the start runs overnight; recurrence uses the start day.</p>
+        <p><strong>Strict</strong> sessions block normal early exits and app Quit. <strong>Non-strict</strong> sessions offer End This Session Early, which dismisses only that occurrence. Work schedules, breaks, and reminders stay on hold. The overlay shows your activity, date, clock, and time remaining.</p>
+        <p>Sessions keep their original end time through sleep or an app restart. The existing system emergency-recovery shortcuts remain available if the overlay becomes unresponsive.</p>
+      </Section>
+
       <Section title="Getting Started" icon="🚀" defaultOpen={true}>
         <h4 style={{ color: '#60a5fa', marginBottom: '0.5rem' }}>What is RhythmDesk?</h4>
         <p style={{ marginBottom: '1rem' }}>
@@ -203,6 +209,7 @@ function HelpPage() {
         <ul style={{ marginLeft: '1.5rem', marginBottom: '1rem' }}>
           <li><strong>Short Break</strong> - Quick rest (e.g., 5 minutes every 30 minutes of work)</li>
           <li><strong>Long Break</strong> - Extended rest (e.g., 15 minutes every 2 hours of work)</li>
+          <li><strong>Mega Break</strong> - Optional longer rest with a custom name and duration tiles from 5 minutes to 1 hour; takes priority when multiple breaks are due</li>
           <li><strong>Break Duration</strong> - How long each break lasts</li>
           <li><strong>Break Interval</strong> - How often breaks occur (based on work time)</li>
           <li>
@@ -222,7 +229,7 @@ function HelpPage() {
           </li>
           <li>
             <strong>Flow-Based Mode</strong> - Advanced mode where you define a custom sequence of activities.
-            Example: Sit (25m) → Short Break (5m) → Stand (10m) → Sit (25m) → Long Break (15m).
+            Example: Sit (25m) → Short Break (5m) → Stand (10m) → Sit (25m). Long and Mega Breaks interrupt the flow when due.
             Each step can have custom duration, color, and overlay settings.
           </li>
         </ul>
@@ -251,6 +258,7 @@ function HelpPage() {
           <li><strong>Stand→Sit Transition</strong> - Time to switch from standing to sitting</li>
           <li><strong>Short Break</strong> - Time for a quick rest</li>
           <li><strong>Long Break</strong> - Time for an extended break</li>
+          <li><strong>Mega Break</strong> - Time for a scheduled extended rest, shown with its custom name</li>
           <li><strong>Water Reminder</strong> - Hydration reminder (if enabled)</li>
           <li><strong>Pause Reminder</strong> - Reminder that schedule is paused (every 5 minutes)</li>
         </ul>
@@ -472,7 +480,7 @@ function HelpPage() {
         <h4 style={{ color: '#8b5cf6', marginBottom: '0.5rem' }}>What Gets Logged</h4>
         <ul style={{ marginLeft: '1.5rem', marginBottom: '1rem' }}>
           <li><strong>Schedule Started / Stopped</strong> - When your schedule activates or deactivates</li>
-          <li><strong>Phase Changes</strong> - Sit, Stand, Short Break, Long Break, Transitions</li>
+          <li><strong>Phase Changes</strong> - Sit, Stand, Short Break, Long Break, Mega Break, Transitions</li>
           <li><strong>Session Paused / Resumed</strong> - Manual pauses and resumes</li>
           <li><strong>Breaks Skipped / Postponed</strong> - When you skip or delay a break</li>
           <li><strong>Flow Changes</strong> - Shuffle, reverse, or custom flow order applied</li>

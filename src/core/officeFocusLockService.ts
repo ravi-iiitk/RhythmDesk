@@ -10,6 +10,7 @@
 import { EventEmitter } from 'events';
 import { OfficeFocusLockState, INITIAL_OFFICE_FOCUS_LOCK_STATE, FocusSessionMode } from '../shared/types';
 import { minutesToMs } from '../shared/timeUtils';
+import { getRestBlockService } from './restBlockService';
 
 class OfficeFocusLockService extends EventEmitter {
   private state: OfficeFocusLockState;
@@ -30,11 +31,12 @@ class OfficeFocusLockService extends EventEmitter {
    */
   start(label: string, durationMinutes: number, isStrictMode: boolean = false, focusSessionMode: FocusSessionMode | null = null): boolean {
     // A second start must not replace the active lock's timer or ownership.
-    if (this.state.isActive) {
+    if (this.state.isActive || getRestBlockService().isDisciplineActive()) {
       return false;
     }
 
     const durationMs = minutesToMs(durationMinutes);
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return false;
     
     this.state = {
       isActive: true,

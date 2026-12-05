@@ -13,6 +13,7 @@
 import { EventEmitter } from 'events';
 import { FocusSession, Schedule } from '../shared/types';
 import logger from './logger';
+import { configStore } from './storage/configStore';
 
 export class FocusSessionService extends EventEmitter {
   private activeSession: FocusSession | null = null;
@@ -25,7 +26,7 @@ export class FocusSessionService extends EventEmitter {
     const sessions = schedule?.focusSessions ?? [];
 
     const candidate = sessions.length > 0
-      ? this.findActive(sessions, now)
+      ? this.findActive(sessions, now, schedule?.id)
       : null;
 
     if (candidate) {
@@ -68,6 +69,30 @@ export class FocusSessionService extends EventEmitter {
     this.emit('ended', prev);
   }
 
+  /** Skip only the focus windows already active at the time of recovery. */
+  dismissCurrentOccurrences(schedule: Schedule | null, now: number = Date.now()): void {
+    if (!schedule) return;
+    const dismissed = Object.fromEntries(Object.entries(configStore.getFocusDismissedOccurrences())
+      .filter(([, end]) => end > now));
+    for (const session of schedule.focusSessions ?? []) {
+      if (!this.findActive([session], now, undefined)) continue;
+      const nextDay = new Date(now);
+      nextDay.setHours(24, 0, 0, 0);
+      dismissed[this.occurrenceKey(schedule.id, session.id, now)] = nextDay.getTime();
+    }
+    configStore.saveFocusDismissedOccurrences(dismissed);
+  }
+
+  isOccurrenceDismissed(scheduleId: string | null, sessionId: string | null, endsAt: number | null, now: number = Date.now()): boolean {
+    if (!scheduleId || !sessionId || !endsAt) return false;
+    return (configStore.getFocusDismissedOccurrences()[this.occurrenceKey(scheduleId, sessionId, now)] ?? 0) > now;
+  }
+
+  private occurrenceKey(scheduleId: string, sessionId: string, now: number): string {
+    const day = new Date(now);
+    return JSON.stringify([scheduleId, sessionId, day.getFullYear(), day.getMonth(), day.getDate()]);
+  }
+
   isActive(): boolean {
     return !!this.activeSession;
   }
@@ -95,15 +120,17 @@ export class FocusSessionService extends EventEmitter {
       0,
     ).getTime();
     // For overnight sessions (endTime < startTime), end is on the next calendar day
-    if (endMs <= now) {
-      endMs += 24 * 60 * 60 * 1000;
+    if (session.endTime < session.startTime && endMs <= now) {
+      const nextDay = new Date(endMs);
+      nextDay.setDate(nextDay.getDate() + 1);
+      endMs = nextDay.getTime();
     }
     return endMs;
   }
 
   // ---------------------------------------------------------------------------
 
-  private findActive(sessions: FocusSession[], now: number): FocusSession | null {
+  private findActive(sessions: FocusSession[], now: number, scheduleId?: string): FocusSession | null {
     const date = new Date(now);
     const dow = date.getDay(); // 0 = Sun
     const hh = String(date.getHours()).padStart(2, '0');
@@ -121,7 +148,11 @@ export class FocusSessionService extends EventEmitter {
         // Recurring mode: daysOfWeek (empty = every day)
         if (s.daysOfWeek.length > 0 && !s.daysOfWeek.includes(dow)) continue;
       }
-      if (timeStr >= s.startTime && timeStr < s.endTime) return s;
+      if (timeStr >= s.startTime && timeStr < s.endTime) {
+        const key = scheduleId ? this.occurrenceKey(scheduleId, s.id, now) : '';
+        if (scheduleId && (configStore.getFocusDismissedOccurrences()[key] ?? 0) > now) continue;
+        return s;
+      }
     }
     return null;
   }

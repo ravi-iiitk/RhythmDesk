@@ -13,6 +13,7 @@
  *    - PHASE_COMPLETED: Natural phase timer expiry
  *    - SHORT_BREAK_DUE: Cumulative work time triggers short break
  *    - LONG_BREAK_DUE: Cumulative work time triggers long break
+ *    - MEGA_BREAK_DUE: Cumulative work time triggers Mega Break
  *    - POSTPONE_ENDED: Postponed break timer expires
  *    - PAUSE_ENDED: Timed pause ends
  * 
@@ -100,8 +101,8 @@ export const TRANSITION_TABLE: Record<string, TransitionDefinition> = {
       'currentPhase is work phase (sit/stand)',
       'cumulativeWorkTimeMs >= shortBreakThreshold',
       'timeSinceLastShortBreak >= shortBreakInterval',
-      'isPostponed === false',
-      'flow mode: only long breaks interrupt (short breaks are in flow)',
+      'no pending equal-or-higher priority break',
+      'flow mode: only Long and Mega breaks interrupt (short breaks are in flow)',
     ],
     postconditions: [
       'interruptedPhase = currentPhase',
@@ -124,7 +125,7 @@ export const TRANSITION_TABLE: Record<string, TransitionDefinition> = {
     preconditions: [
       'currentPhase is work phase (sit/stand)',
       'cumulativeWorkTimeMs >= longBreakThreshold',
-      'isPostponed === false',
+      'no pending equal-or-higher priority break',
     ],
     postconditions: [
       'interruptedPhase = currentPhase',
@@ -136,6 +137,27 @@ export const TRANSITION_TABLE: Record<string, TransitionDefinition> = {
     sideEffects: [
       'emit phaseChange event',
       'show overlay (strict if strictMode enabled)',
+    ],
+    persistence: { saveSnapshot: true, updateConfig: false },
+    overlay: { show: true },
+  },
+  MEGA_BREAK_DUE: {
+    name: 'Mega break triggered by cumulative work time',
+    category: 'automatic',
+    preconditions: [
+      'currentPhase is work phase (sit/stand)',
+      'megaBreak.enabled and cumulativeWorkTimeMs >= megaBreakThreshold',
+      'no active break',
+    ],
+    postconditions: [
+      'interruptedPhase = currentPhase',
+      'interruptedPhaseRemainingMs = phaseRemainingMs',
+      'currentPhase = mega-break',
+      'phaseTimers set for configured duration',
+    ],
+    sideEffects: [
+      'emit phaseChange event',
+      'show overlay with custom name',
     ],
     persistence: { saveSnapshot: true, updateConfig: false },
     overlay: { show: true },
@@ -196,7 +218,7 @@ export const TRANSITION_TABLE: Record<string, TransitionDefinition> = {
     preconditions: [
       'currentPhase !== idle',
       'isPaused === false',
-      'schedule.noSkipEnabled !== true',
+      'activity skip is enabled, or the current phase is a break',
     ],
     postconditions: [
       'currentPhase = computeNextPhase()',
@@ -216,7 +238,7 @@ export const TRANSITION_TABLE: Record<string, TransitionDefinition> = {
     name: 'User postpones break',
     category: 'user',
     preconditions: [
-      'currentPhase is break phase (short-break/long-break)',
+      'currentPhase is break phase (short-break/long-break/mega-break)',
       'isPaused === false',
       'isPostponed === false',
       'postponeCountsToday[breakType] < maxPostpones',

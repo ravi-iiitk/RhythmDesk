@@ -30,6 +30,7 @@ import { PHASE_DISPLAY_NAMES } from '../shared/constants';
 import { formatDurationHuman } from '../shared/timeUtils';
 import { showMainWindow, setQuitting, closeOverlay, getOverlayWindow, getMainWindow } from './windowManager';
 import { isFocusLockdownActive, startQuickFocusLockdown } from './focusLockdown';
+import { importantInterruption } from '../core/importantInterruption';
 
 /**
  * Format milliseconds to minutes only (rounded) for tray display
@@ -75,8 +76,14 @@ let hasPendingUpdate: boolean = false;
 // NOTE: Does NOT include currentPhase - phase changes don't rebuild menu
 interface TrayMenuState {
   scheduleName: string | null;
+  currentPhase: PhaseType;
   isPaused: boolean;
   isPostponed: boolean;
+  pendingBreakPhase: PhaseType | null;
+  canPostpone: boolean;
+  canSkipCurrentBreak: boolean;
+  noSkipEnabled: boolean;
+  postponeOptions: string;
   focusLockActive: boolean;
   focusLockLabel: string;
   focusSessionLockdown: boolean; // hard lockdown from focus sessions
@@ -153,6 +160,7 @@ export function updateTrayWithTick(tick: TimerTick): void {
   // Rebuild menu on phase change OR every 30 seconds (for time accuracy)
   if (phaseChanged || needsTimeRefresh) {
     rebuildMenuWithTracking();
+    previousMenuState = extractMenuState(tick);
   } else {
     // Still check for structural changes (pause/resume, etc.)
     checkAndRebuildMenuIfNeeded(tick);
@@ -293,6 +301,8 @@ function updateTrayTooltip(tick: TimerTick): void {
   logTrayTooltipUpdated(tick.currentPhase, tick.phaseRemainingMs);
 
   const lines: string[] = [];
+  const interruption = importantInterruption.get();
+  if (interruption) lines.push(`Important interruption: ${interruption.reason} · ${formatMinutesOnly(interruption.endsAt - Date.now())} left`);
   
   if (tick.scheduleName) {
     // Header with schedule name
@@ -314,7 +324,10 @@ function updateTrayTooltip(tick: TimerTick): void {
     if (tick.isPaused) {
       lines.push('⏸️ PAUSED');
     } else if (tick.isPostponed) {
-      lines.push('⏳ POSTPONED');
+      const pendingName = tick.pendingBreakPhase === 'mega-break'
+        ? tick.breakProgress.megaBreakName
+        : tick.pendingBreakPhase ? PHASE_DISPLAY_NAMES[tick.pendingBreakPhase] : 'Break';
+      lines.push(`⏳ ${pendingName} pending (${formatMinutesOnly(tick.pendingBreakInMs)})`);
     }
     
     // Next activity
@@ -336,9 +349,9 @@ function updateTrayTooltip(tick: TimerTick): void {
     // Next break info (when is the next scheduled break)
     const bp = tick.breakProgress;
     if (bp.nextBreakType && bp.nextBreakInMs > 0) {
-      const nextBreakName = bp.nextBreakType === 'short-break' ? 'Short Break' : 'Long Break';
+      const nextBreakName = bp.nextBreakType === 'short-break' ? 'Short Break' : bp.nextBreakType === 'mega-break' ? bp.megaBreakName : 'Long Break';
       const nextBreakIn = formatMinutesOnly(bp.nextBreakInMs);
-      lines.push(`☕ ${nextBreakName} in ${nextBreakIn}`);
+      lines.push(`${getPhaseEmoji(bp.nextBreakType)} ${nextBreakName} in ${nextBreakIn}`);
     }
     
     // Cumulative work time
@@ -366,6 +379,7 @@ function getPhaseEmoji(phase: PhaseType): string {
     case 'stand-to-sit-transition': return '⬇️';
     case 'short-break': return '☕';
     case 'long-break': return '🌴';
+    case 'mega-break': return '🛋️';
     case 'idle': return '💤';
     default: return '▶️';
   }
@@ -420,8 +434,14 @@ function rebuildMenuWithTracking(): void {
 function extractMenuState(tick: TimerTick): TrayMenuState {
   return {
     scheduleName: tick.scheduleName,
+    currentPhase: tick.currentPhase,
     isPaused: tick.isPaused,
     isPostponed: tick.isPostponed,
+    pendingBreakPhase: tick.pendingBreakPhase,
+    canPostpone: tick.canPostpone,
+    canSkipCurrentBreak: tick.canSkipCurrentBreak !== false,
+    noSkipEnabled: tick.noSkipEnabled,
+    postponeOptions: tick.postponeOptions.join(','),
     focusLockActive: tick.officeFocusLock.isActive,
     focusLockLabel: tick.officeFocusLock.label,
     focusSessionLockdown: isFocusLockdownActive(),
@@ -437,8 +457,14 @@ function hasMenuStateChanged(current: TrayMenuState, previous: TrayMenuState | n
   
   return (
     current.scheduleName !== previous.scheduleName ||
+    current.currentPhase !== previous.currentPhase ||
     current.isPaused !== previous.isPaused ||
     current.isPostponed !== previous.isPostponed ||
+    current.pendingBreakPhase !== previous.pendingBreakPhase ||
+    current.canPostpone !== previous.canPostpone ||
+    current.canSkipCurrentBreak !== previous.canSkipCurrentBreak ||
+    current.noSkipEnabled !== previous.noSkipEnabled ||
+    current.postponeOptions !== previous.postponeOptions ||
     current.focusLockActive !== previous.focusLockActive ||
     current.focusLockLabel !== previous.focusLockLabel ||
     current.focusSessionLockdown !== previous.focusSessionLockdown
@@ -480,6 +506,12 @@ function buildStaticTrayMenu(): Electron.Menu {
   const tick = currentTick;
 
   const menuItems: Electron.MenuItemConstructorOptions[] = [];
+  const interruption = importantInterruption.get();
+  if (interruption) {
+    menuItems.push({ label: `${interruption.reason} · access until ${new Date(interruption.endsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, enabled: false });
+    if (interruption.source !== 'calendar-or-planned') menuItems.push({ label: 'End access and resume now', click: () => importantInterruption.end() });
+    menuItems.push({ type: 'separator' });
+  }
   
   // ---- Status Header with full info (using minutes only to avoid looking stale) ----
   if (tick?.scheduleName) {
@@ -497,7 +529,10 @@ function buildStaticTrayMenu(): Electron.Menu {
     if (tick.isPaused) {
       menuItems.push({ label: '⏸ PAUSED', enabled: false });
     } else if (tick.isPostponed) {
-      menuItems.push({ label: '⏳ POSTPONED', enabled: false });
+      const pendingName = tick.pendingBreakPhase === 'mega-break'
+        ? tick.breakProgress.megaBreakName
+        : tick.pendingBreakPhase ? PHASE_DISPLAY_NAMES[tick.pendingBreakPhase] : 'Break';
+      menuItems.push({ label: `⏳ ${pendingName} pending`, enabled: false });
     }
     
     // Next activity
@@ -519,9 +554,9 @@ function buildStaticTrayMenu(): Electron.Menu {
     // Next break info
     const bp = tick.breakProgress;
     if (bp.nextBreakType && bp.nextBreakInMs > 0) {
-      const nextBreakName = bp.nextBreakType === 'short-break' ? 'Short Break' : 'Long Break';
+      const nextBreakName = bp.nextBreakType === 'short-break' ? 'Short Break' : bp.nextBreakType === 'mega-break' ? bp.megaBreakName : 'Long Break';
       const nextBreakIn = formatMinutesOnly(bp.nextBreakInMs);
-      menuItems.push({ label: `☕ ${nextBreakName} in ${nextBreakIn}`, enabled: false });
+      menuItems.push({ label: `${getPhaseEmoji(bp.nextBreakType)} ${nextBreakName} in ${nextBreakIn}`, enabled: false });
     }
     
     // Focus lock status
@@ -539,10 +574,10 @@ function buildStaticTrayMenu(): Electron.Menu {
     
     // Water reminder active
     if (tick.waterReminderActive) {
-      menuItems.push({ label: '� Water Reminder Active', enabled: false });
+      menuItems.push({ label: '💧 Water Reminder Active', enabled: false });
     }
   } else {
-    menuItems.push({ label: '�� No active schedule', enabled: false });
+    menuItems.push({ label: '💤 No active schedule', enabled: false });
   }
   
   if (tick?.cumulativeWorkTimeMs && tick.cumulativeWorkTimeMs > 60000) {
@@ -553,13 +588,15 @@ function buildStaticTrayMenu(): Electron.Menu {
   // State flags for smart visibility
   const hasSchedule = !!tick?.scheduleName;
   const isPaused = tick?.isPaused || false;
-  const isInBreak = tick?.currentPhase === 'short-break' || tick?.currentPhase === 'long-break';
-  const canExtend = tick && ['sit', 'stand', 'short-break', 'long-break', 'custom'].includes(tick.currentPhase);
+  const isInBreak = tick?.currentPhase === 'short-break' || tick?.currentPhase === 'long-break' || tick?.currentPhase === 'mega-break';
+  const canExtend = tick && ['sit', 'stand', 'short-break', 'long-break', 'mega-break', 'custom'].includes(tick.currentPhase);
   const canPostpone = tick?.canPostpone || false;
   const focusLockActive = tick?.officeFocusLock.isActive || false;
-  const focusSessionLockdown = isFocusLockdownActive();
+  const focusSessionLockdown = isFocusLockdownActive() || getRestBlockService().isDisciplineActive();
   const restBlockService = getRestBlockService();
   const isInRestBlock = restBlockService.getState().isActive;
+  const canSkipPhase = hasSchedule && !focusSessionLockdown && tick?.canSkipPhase !== false;
+  const canStopRest = isInRestBlock && !restBlockService.getState().isStrictMode && !isFocusLockdownActive();
 
   // Quick actions — show only what's relevant
   if (isPaused) {
@@ -568,10 +605,16 @@ function buildStaticTrayMenu(): Electron.Menu {
     menuItems.push({ label: '⏸ Pause Timer', click: () => timerEngine.pause(), enabled: hasSchedule && !focusSessionLockdown });
   }
   if (hasSchedule && !isPaused) {
-    menuItems.push({ label: '⏭ Skip Phase', click: () => timerEngine.skipPhase(), enabled: !focusSessionLockdown });
+    const pendingName = tick?.pendingBreakPhase === 'mega-break'
+      ? tick.breakProgress.megaBreakName
+      : tick?.pendingBreakPhase ? PHASE_DISPLAY_NAMES[tick.pendingBreakPhase] : 'Break';
+    const skipLabel = tick?.isPostponed
+      ? `⏭ Skip Pending ${pendingName}`
+      : isInBreak ? `⏭ Skip ${tick?.currentPhaseLabel || 'Break'}` : '⏭ Skip Phase';
+    menuItems.push({ label: skipLabel, click: () => timerEngine.skipPhase(), enabled: !!canSkipPhase });
   }
-  if (isInRestBlock || (isInBreak && !focusSessionLockdown)) {
-    menuItems.push({ label: '⏹️ Stop Break', click: () => { if (isInRestBlock) restBlockService.stop(); else timerEngine.skipPhase(); } });
+  if (isInRestBlock) {
+    menuItems.push({ label: restBlockService.isDisciplineActive() ? '⏹️ End Discipline Session' : '⏹️ Stop Rest', enabled: canStopRest, click: () => restBlockService.stop() });
   }
   menuItems.push({ type: 'separator' });
 
@@ -590,14 +633,13 @@ function buildStaticTrayMenu(): Electron.Menu {
   }
 
   // ---- Postpone (top-level submenu, only when can postpone) ----
-  if (canPostpone && !focusSessionLockdown) {
+  if (canPostpone && !isPaused && !focusSessionLockdown && tick?.postponeOptions.length) {
     menuItems.push({
       label: '⏳ Postpone...',
-      submenu: [
-        { label: '2 minutes', click: () => timerEngine.postpone(2) },
-        { label: '5 minutes', click: () => timerEngine.postpone(5) },
-        { label: '10 minutes', click: () => timerEngine.postpone(10) },
-      ],
+      submenu: tick.postponeOptions.map(minutes => ({
+        label: minutes === 60 ? '1 hour' : `${minutes} minutes`,
+        click: () => timerEngine.postpone(minutes),
+      })),
     });
   }
 
@@ -633,7 +675,7 @@ function buildStaticTrayMenu(): Electron.Menu {
       { label: '🔀 Shuffle Flow', click: () => timerEngine.shuffleFlow(), enabled: hasSchedule && !focusSessionLockdown },
       { label: '↩️ Reverse Flow', click: () => timerEngine.reverseFlow(), enabled: hasSchedule && !focusSessionLockdown },
       { type: 'separator' },
-      { label: '🔄 Reset Session', click: () => timerEngine.resetSession(), enabled: hasSchedule && !focusSessionLockdown },
+      { label: '🔄 Reset Session', click: () => timerEngine.resetSession(), enabled: hasSchedule && !focusSessionLockdown && tick?.canResetSession !== false },
     ],
   });
 

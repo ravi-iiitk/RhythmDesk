@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Schedule, DayOfWeek, DEFAULT_SCHEDULE, ScheduleMode, FlowStep, FlowStepType, FocusSession, POSTPONE_DURATION_PRESETS, DEFAULT_POSTPONE_DURATION_OPTIONS, MAX_DAILY_ACTION_COUNT, MAX_TRANSITION_EXTENSIONS_PER_DAY, normalizePostponeDurationOptions } from '../../shared/types';
+import { Schedule, DayOfWeek, DEFAULT_SCHEDULE, DEFAULT_MEGA_BREAK_CONFIG, MEGA_BREAK_DURATION_TILES, ScheduleMode, FlowStep, FlowStepType, FocusSession, POSTPONE_DURATION_PRESETS, DEFAULT_POSTPONE_DURATION_OPTIONS, MAX_DAILY_ACTION_COUNT, MAX_TRANSITION_EXTENSIONS_PER_DAY, TRANSITION_ACTIVITY_EXTENSION_OPTIONS, withTwoMinutePostpone, normalizePostponeDurationOptions, normalizeTransitionExtensionOptions } from '../../shared/types';
 import { DAY_SHORT_LABELS } from '../../shared/constants';
 import {
   getDefaultFlowSteps,
@@ -97,6 +97,7 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
         longBreakEnabled: rest.longBreakEnabled ?? true,
         longBreakEveryMinutes: rest.longBreakEveryMinutes ?? 150,
         longBreakDurationMinutes: rest.longBreakDurationMinutes ?? 15,
+        megaBreak: { ...DEFAULT_MEGA_BREAK_CONFIG, ...rest.megaBreak },
         // Strict mode
         strictModeEnabled: rest.strictModeEnabled ?? true,
         // No skip mode
@@ -109,6 +110,8 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
         maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, rest.maxPostponesPerDay ?? 3)),
         maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, rest.maxSkipsPerDay ?? rest.shortBreak?.maxSkipsPerDay ?? 2)),
         maxTransitionExtensionsPerDay: Math.min(MAX_TRANSITION_EXTENSIONS_PER_DAY, Math.max(0, rest.maxTransitionExtensionsPerDay ?? 3)),
+        strictTransitions: rest.strictTransitions ?? false,
+        transitionExtensionOptionsMinutes: normalizeTransitionExtensionOptions(rest.transitionExtensionOptionsMinutes),
         // Cumulative work time settings
         transitionsCountAsCumulativeWork: rest.transitionsCountAsCumulativeWork ?? true,
         shortBreaksCountAsCumulativeWork: rest.shortBreaksCountAsCumulativeWork ?? true,
@@ -166,6 +169,10 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
     });
   };
 
+  const updateMegaBreak = (changes: Partial<NonNullable<Schedule['megaBreak']>>) => {
+    setFormData(prev => ({ ...prev, megaBreak: { ...DEFAULT_MEGA_BREAK_CONFIG, ...prev.megaBreak, ...changes } }));
+  };
+
   const handleDayToggle = (day: DayOfWeek) => {
     const newDays = formData.activeDays.includes(day)
       ? formData.activeDays.filter((d) => d !== day)
@@ -173,12 +180,14 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
     handleChange('activeDays', newDays);
   };
 
-  const togglePostponePreset = (minutes: number) => {
-    const selected = normalizePostponeDurationOptions(formData.postponeOptionsMinutes);
-    const next = selected.includes(minutes)
-      ? selected.filter((value) => value !== minutes)
-      : [...selected, minutes].sort((a, b) => a - b);
-    handleChange('postponeOptionsMinutes', next.length ? next : [...DEFAULT_POSTPONE_DURATION_OPTIONS]);
+  const updateBreakPostpone = (kind: 'shortBreak' | 'longBreak', changes: Partial<Schedule['shortBreak']>) => {
+    setFormData(prev => ({ ...prev, [kind]: { ...prev[kind], ...changes } }));
+  };
+
+  const toggleBreakPostponePreset = (kind: 'shortBreak' | 'longBreak', minutes: number) => {
+    const selected = withTwoMinutePostpone(formData[kind]?.postponeOptionsMinutes ?? formData.postponeOptionsMinutes);
+    const next = selected.includes(minutes) ? selected.filter(value => value !== minutes) : [...selected, minutes];
+    updateBreakPostpone(kind, { postponeOptionsMinutes: withTwoMinutePostpone(next) });
   };
 
   // Flow builder handlers
@@ -333,32 +342,154 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
       },
       // Sync to nested break configs
       shortBreak: {
+        ...formData.shortBreak,
         enabled: formData.shortBreakEnabled ?? true,
         everyMinutes: formData.shortBreakEveryMinutes ?? 60,
         durationMinutes: formData.shortBreakDurationMinutes ?? 5,
-        strictModeEnabled: formData.strictModeEnabled ?? true,
-        allowPostpone: formData.allowPostpone ?? true,
-        postponeOptionsMinutes: normalizePostponeDurationOptions(formData.postponeOptionsMinutes),
-        maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.maxPostponesPerDay ?? 3)),
-        maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.maxSkipsPerDay ?? 2)),
+        strictModeEnabled: formData.shortBreak?.strictModeEnabled ?? formData.strictModeEnabled ?? true,
+        allowPostpone: formData.shortBreak?.allowPostpone ?? formData.allowPostpone ?? true,
+        allowSkip: formData.shortBreak?.allowSkip ?? true,
+        postponeOptionsMinutes: withTwoMinutePostpone(formData.shortBreak?.postponeOptionsMinutes ?? formData.postponeOptionsMinutes),
+        maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.shortBreak?.maxPostponesPerDay ?? formData.maxPostponesPerDay ?? 3)),
+        maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.shortBreak?.maxSkipsPerDay ?? formData.maxSkipsPerDay ?? 2)),
       },
       longBreak: {
+        ...formData.longBreak,
         enabled: formData.longBreakEnabled ?? true,
         everyMinutes: formData.longBreakEveryMinutes ?? 150,
         durationMinutes: formData.longBreakDurationMinutes ?? 15,
-        strictModeEnabled: formData.strictModeEnabled ?? true,
-        allowPostpone: formData.allowPostpone ?? true,
-        postponeOptionsMinutes: normalizePostponeDurationOptions(formData.postponeOptionsMinutes),
-        maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.maxPostponesPerDay ?? 3)),
-        maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.maxSkipsPerDay ?? 1)),
+        strictModeEnabled: formData.longBreak?.strictModeEnabled ?? formData.strictModeEnabled ?? true,
+        allowPostpone: formData.longBreak?.allowPostpone ?? formData.allowPostpone ?? true,
+        allowSkip: formData.longBreak?.allowSkip ?? true,
+        postponeOptionsMinutes: withTwoMinutePostpone(formData.longBreak?.postponeOptionsMinutes ?? formData.postponeOptionsMinutes),
+        maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.longBreak?.maxPostponesPerDay ?? formData.maxPostponesPerDay ?? 3)),
+        maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.longBreak?.maxSkipsPerDay ?? formData.maxSkipsPerDay ?? 1)),
+      },
+      megaBreak: {
+        ...DEFAULT_MEGA_BREAK_CONFIG,
+        ...formData.megaBreak,
+        allowSkip: formData.megaBreak?.allowSkip ?? true,
+        name: formData.megaBreak?.name?.trim() || 'Mega Break',
+        durationMinutes: Math.max(5, formData.megaBreak?.durationMinutes ?? 30),
+        everyMinutes: Math.max(1, formData.megaBreak?.everyMinutes ?? 240),
+        postponeOptionsMinutes: withTwoMinutePostpone(formData.megaBreak?.postponeOptionsMinutes),
+        maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.megaBreak?.maxPostponesPerDay ?? 2)),
+        maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.megaBreak?.maxSkipsPerDay ?? 1)),
       },
       // Legacy compatibility
       maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, formData.maxSkipsPerDay ?? 2)),
       maxTransitionExtensionsPerDay: Math.min(MAX_TRANSITION_EXTENSIONS_PER_DAY, Math.max(0, formData.maxTransitionExtensionsPerDay ?? 3)),
+      strictTransitions: formData.strictTransitions ?? false,
+      transitionExtensionOptionsMinutes: normalizeTransitionExtensionOptions(formData.transitionExtensionOptionsMinutes),
     };
     
     onSave(savedSchedule);
   };
+
+  const renderBreakPostpone = (kind: 'shortBreak' | 'longBreak') => {
+        const settings = formData[kind];
+        const name = kind === 'shortBreak' ? (scheduleMode === 'flow-based' ? 'Flow / short break' : 'Short break') : 'Long break';
+        const durations = withTwoMinutePostpone(settings?.postponeOptionsMinutes ?? formData.postponeOptionsMinutes);
+        const breakEnabled = kind === 'longBreak' ? formData.longBreakEnabled !== false
+          : scheduleMode === 'flow-based' ? flowSteps.some(step => step.type === 'short-break') : formData.shortBreakEnabled !== false;
+        const postponeEnabled = breakEnabled && (settings?.allowPostpone ?? true);
+        const hasCapacity = (settings?.maxPostponesPerDay ?? formData.maxPostponesPerDay ?? 3) > 0;
+        return <section className="schedule-option-group" data-section={`${kind}-postponement`}>
+          <h4>{name} controls</h4>
+          {kind === 'shortBreak' && scheduleMode === 'flow-based' && <p className="text-muted">Applies to every short break in this flow.</p>}
+          <label className="form-checkbox">
+            <input type="checkbox" checked={settings?.strictModeEnabled ?? formData.strictModeEnabled ?? true}
+              onChange={event => updateBreakPostpone(kind, { strictModeEnabled: event.target.checked })} />
+            Strict {name.toLowerCase()}
+          </label>
+          <p className="text-muted">Prevents closing or marking the break done early. Skip and postponement are controlled separately.</p>
+          <label className="form-checkbox">
+            <input type="checkbox" checked={settings?.allowSkip ?? true}
+              onChange={event => updateBreakPostpone(kind, { allowSkip: event.target.checked })} />
+            Allow {name.toLowerCase()} skip
+          </label>
+          <label className="form-label" htmlFor={`${kind}-skip-limit`}>Max {name.toLowerCase()} skips per day</label>
+          <input id={`${kind}-skip-limit`} type="number" className="form-input" min="0" max={MAX_DAILY_ACTION_COUNT}
+            disabled={!breakEnabled || settings?.allowSkip === false}
+            value={settings?.maxSkipsPerDay ?? formData.maxSkipsPerDay ?? (kind === 'shortBreak' ? 2 : 1)}
+            onChange={event => updateBreakPostpone(kind, { maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, Math.floor(Number(event.target.value) || 0))) })} />
+          <label className="form-checkbox">
+            <input type="checkbox" checked={settings?.allowPostpone ?? true}
+              onChange={event => updateBreakPostpone(kind, { allowPostpone: event.target.checked })} />
+            Allow {name.toLowerCase()} postponement
+          </label>
+          {!breakEnabled ? <p className="text-muted">Enable this break to use its postponement settings. You can choose it now.</p>
+              : !postponeEnabled ? <p className="text-muted">Enable postponement to use these settings.</p> : null}
+          <fieldset className="dependent-settings" disabled={!postponeEnabled}>
+            <label className="form-label">{name} postpone durations</label>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              {POSTPONE_DURATION_PRESETS.map(minutes => <button key={minutes} type="button"
+                className={`btn ${durations.includes(minutes) ? 'btn-primary' : 'btn-secondary'}`}
+                aria-pressed={durations.includes(minutes)} disabled={minutes === 2 || !hasCapacity}
+                title={minutes === 2 ? '2 minutes is included when postponement is available' : undefined}
+                onClick={() => toggleBreakPostponePreset(kind, minutes)}>{minutes === 60 ? '1 hr' : `${minutes} min`}</button>)}
+            </div>
+            <p className="text-muted">2 minutes is included when postponement is available.</p>
+            {!hasCapacity && <p className="text-muted">Set a daily limit above zero to use these durations.</p>}
+            <label className="form-label" htmlFor={`${kind}-postpone-limit`}>Max {name.toLowerCase()} postponements per day</label>
+            <input id={`${kind}-postpone-limit`} type="number" className="form-input" min="0" max={MAX_DAILY_ACTION_COUNT}
+              value={settings?.maxPostponesPerDay ?? formData.maxPostponesPerDay ?? 3}
+              onChange={event => updateBreakPostpone(kind, { maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, Math.floor(Number(event.target.value) || 0))) })} />
+          </fieldset>
+        </section>;
+  };
+
+
+  const hasFlowTransition = flowSteps.some(step => step.type === 'sit-to-stand-transition' || step.type === 'stand-to-sit-transition');
+  const transitionAvailable = scheduleMode === 'rule-based' || hasFlowTransition;
+
+  const renderTransitionPostpone = () => (
+    <section className="schedule-option-group" data-section="transition-postponement">
+      <h4>Activity transition postponement</h4>
+      <div className="form-group">
+        <label className="form-checkbox">
+          <input type="checkbox" checked={formData.allowPostpone !== false && formData.strictTransitions !== true}
+            onChange={e => setFormData(prev => ({ ...prev, allowPostpone: e.target.checked, strictTransitions: false }))} />
+          Allow transition postponement
+        </label>
+        <p className="text-muted">{!transitionAvailable ? 'Add a sit/stand transition to the flow to use these settings.' : 'Allows Stay seated / Stay standing when a transition is due, even with activity Strict Mode on. Breaks have their own settings.'}</p>
+      </div>
+      <fieldset className="dependent-settings" disabled={formData.strictTransitions === true || formData.allowPostpone === false || !transitionAvailable}>
+      <div className="form-group">
+        <label className="form-label">Max transition postponements per day</label>
+        <input
+          type="number"
+          className="form-input"
+          value={formData.maxTransitionExtensionsPerDay ?? 3}
+          onChange={(e) => handleChange('maxTransitionExtensionsPerDay', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
+          onBlur={(e) => !e.target.value && handleChange('maxTransitionExtensionsPerDay', 0)}
+          min="0"
+          max={MAX_TRANSITION_EXTENSIONS_PER_DAY}
+        />
+        <p className="text-muted" style={{ fontSize: '0.72rem', marginTop: '0.25rem' }}>
+          Limits how many times you can continue the current activity before a sit/stand transition. Maximum {MAX_TRANSITION_EXTENSIONS_PER_DAY} per day.
+        </p>
+      </div>
+      <div className="form-group">
+        <label className="form-label">Transition postponement durations</label>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+          {TRANSITION_ACTIVITY_EXTENSION_OPTIONS.map(minutes => {
+            const selected = normalizeTransitionExtensionOptions(formData.transitionExtensionOptionsMinutes);
+            const active = selected.includes(minutes);
+            return <button key={minutes} type="button" className={`btn ${active ? 'btn-primary' : 'btn-secondary'}`} aria-pressed={active} disabled={(formData.maxTransitionExtensionsPerDay ?? 3) <= 0}
+              onClick={() => {
+                const next = active ? selected.filter(option => option !== minutes) : [...selected, minutes];
+                if (next.length) handleChange('transitionExtensionOptionsMinutes', normalizeTransitionExtensionOptions(next));
+              }}>{minutes} min</button>;
+          })}
+        </div>
+        <p className="text-muted">Choose one or more durations for Stay seated / Stay standing.</p>
+        {(formData.maxTransitionExtensionsPerDay ?? 3) <= 0 && <p className="text-muted">Set a daily limit above zero to use these durations.</p>}
+      </div>
+      </fieldset>
+
+    </section>
+  );
 
   return (
     <form onSubmit={handleSubmit} className="card">
@@ -657,6 +788,11 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
         </div>
       )}
 
+      {scheduleMode === 'flow-based' && <>
+        {renderBreakPostpone('shortBreak')}
+        {renderTransitionPostpone()}
+      </>}
+
       {/* Sit/Stand Durations (only shown in rule-based mode) */}
       {scheduleMode === 'rule-based' && (
         <>
@@ -730,6 +866,8 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
             </p>
           </div>
 
+          {renderTransitionPostpone()}
+
           {/* Short Break */}
           <div className="form-group">
             <label className="form-checkbox">
@@ -772,6 +910,7 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
               </p>
             </>
           )}
+          {renderBreakPostpone('shortBreak')}
         </>
       )}
 
@@ -812,31 +951,126 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
               />
             </div>
           </div>
-          <div style={{ marginTop: '0.5rem', padding: '0.75rem', background: 'var(--bg-secondary)', borderRadius: '0.375rem' }}>
-            <p className="form-label" style={{ marginBottom: '0.5rem' }}>Count toward cumulative work time:</p>
-            <div style={{ display: 'flex', gap: '1.5rem' }}>
-              <label className="form-checkbox">
-                <input
-                  type="checkbox"
-                  checked={formData.transitionsCountAsCumulativeWork ?? true}
-                  onChange={(e) => handleChange('transitionsCountAsCumulativeWork', e.target.checked)}
-                />
-                Transitions
-              </label>
-              <label className="form-checkbox">
-                <input
-                  type="checkbox"
-                  checked={formData.shortBreaksCountAsCumulativeWork ?? true}
-                  onChange={(e) => handleChange('shortBreaksCountAsCumulativeWork', e.target.checked)}
-                />
-                Short Breaks
-              </label>
+        </>
+      )}
+
+      {renderBreakPostpone('longBreak')}
+
+      <section className="schedule-option-group" data-section="mega-break">
+      <h4>Mega Break</h4>
+      <div className="form-group">
+        <label className="form-checkbox">
+          <input type="checkbox" checked={formData.megaBreak?.enabled ?? false}
+            onChange={e => updateMegaBreak({ enabled: e.target.checked })} />
+          Enable Mega Breaks
+        </label>
+      </div>
+      {formData.megaBreak?.enabled && (
+        <>
+          <div className="form-row">
+            <div className="form-group">
+              <label className="form-label">Break Name</label>
+              <input className="form-input" type="text" maxLength={50}
+                value={formData.megaBreak.name}
+                onChange={e => updateMegaBreak({ name: e.target.value })} />
             </div>
-            <p className="text-muted" style={{ fontSize: '0.7rem', marginTop: '0.25rem' }}>
-              Checked items count toward long break trigger threshold
-            </p>
+            <div className="form-group">
+              <label className="form-label">Every (work minutes)</label>
+              <input className="form-input" type="number" min="1"
+                value={formData.megaBreak.everyMinutes}
+                onChange={e => updateMegaBreak({ everyMinutes: Number(e.target.value) })}
+                onBlur={e => { if (!Number.isFinite(Number(e.target.value)) || Number(e.target.value) < 1) updateMegaBreak({ everyMinutes: 240 }); }} />
+            </div>
+          </div>
+          <div className="form-group">
+            <label className="form-label">Duration</label>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              {MEGA_BREAK_DURATION_TILES.map(minutes => (
+                <button key={minutes} type="button"
+                  className={`btn ${formData.megaBreak?.durationMinutes === minutes ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => updateMegaBreak({ durationMinutes: minutes })}>
+                  {minutes < 60 ? `${minutes} min` : '1 hr'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="form-group">
+            <label className="form-checkbox">
+              <input type="checkbox" checked={formData.megaBreak.strictModeEnabled}
+                onChange={e => updateMegaBreak({ strictModeEnabled: e.target.checked })} />
+              Strict Mega Break
+            </label>
+            <p className="text-muted">Prevents closing or marking the break done early. Skip and Postpone are controlled separately.</p>
+          </div>
+          <div className="form-group">
+            <label className="form-checkbox">
+              <input type="checkbox" checked={formData.megaBreak.allowPostpone}
+                onChange={e => updateMegaBreak({ allowPostpone: e.target.checked })} />
+              Allow Mega Break Postpone
+            </label>
+            <p className="text-muted">Allow delaying the break, including in Semi-Strict Focus, subject to the daily limit.</p>
+          </div>
+          {!formData.megaBreak.allowPostpone && <p className="text-muted">Turn on Mega Break postponement to use these settings.</p>}
+          <fieldset className="dependent-settings" disabled={!formData.megaBreak.allowPostpone}>
+              <div className="form-group">
+                <label className="form-label">Mega Break postpone durations</label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  {POSTPONE_DURATION_PRESETS.map(minutes => {
+                    const selected = withTwoMinutePostpone(formData.megaBreak?.postponeOptionsMinutes).includes(minutes);
+                    return (
+                      <button key={minutes} type="button" className={`btn ${selected ? 'btn-primary' : 'btn-secondary'}`} disabled={minutes === 2 || (formData.megaBreak?.maxPostponesPerDay ?? 0) <= 0}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          if (minutes === 2) return;
+                          const options = withTwoMinutePostpone(formData.megaBreak?.postponeOptionsMinutes);
+                          const next = selected ? options.filter(option => option !== minutes) : [...options, minutes];
+                          updateMegaBreak({ postponeOptionsMinutes: next.length ? next : options });
+                        }}>
+                        {minutes === 60 ? '1 hr' : `${minutes} min`}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(formData.megaBreak.maxPostponesPerDay ?? 0) <= 0 && <p className="text-muted">Set a daily limit above zero to use these durations.</p>}
+              </div>
+              <div className="form-group">
+                <label className="form-label">Max Mega Break Postpones Per Day</label>
+                <input type="number" className="form-input" min="0" max={MAX_DAILY_ACTION_COUNT}
+                  value={formData.megaBreak.maxPostponesPerDay}
+                  onChange={e => updateMegaBreak({ maxPostponesPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, Number(e.target.value))) })} />
+              </div>
+          </fieldset>
+          <div className="form-group">
+            <label className="form-checkbox"><input type="checkbox" checked={formData.megaBreak.allowSkip ?? true}
+              onChange={e => updateMegaBreak({ allowSkip: e.target.checked })} /> Allow Mega Break Skip</label>
+            <label className="form-label" htmlFor="megaBreak-skip-limit">Max Mega Break Skips Per Day</label>
+            <input id="megaBreak-skip-limit" type="number" className="form-input" min="0" max={MAX_DAILY_ACTION_COUNT} disabled={formData.megaBreak.allowSkip === false}
+              value={formData.megaBreak.maxSkipsPerDay}
+              onChange={e => updateMegaBreak({ maxSkipsPerDay: Math.min(MAX_DAILY_ACTION_COUNT, Math.max(0, Number(e.target.value))) })} />
           </div>
         </>
+      )}
+      </section>
+
+      {(formData.longBreakEnabled || formData.megaBreak?.enabled) && (
+        <div style={{ marginTop: '0.5rem', padding: '0.75rem', background: 'var(--bg-secondary)', borderRadius: '0.375rem' }}>
+          <p className="form-label" style={{ marginBottom: '0.5rem' }}>Count toward cumulative work time:</p>
+          <div style={{ display: 'flex', gap: '1.5rem' }}>
+            <label className="form-checkbox">
+              <input type="checkbox" checked={formData.transitionsCountAsCumulativeWork ?? true}
+                onChange={e => handleChange('transitionsCountAsCumulativeWork', e.target.checked)} />
+              Transitions
+            </label>
+            <label className="form-checkbox">
+              <input type="checkbox" checked={formData.shortBreaksCountAsCumulativeWork ?? true}
+                onChange={e => handleChange('shortBreaksCountAsCumulativeWork', e.target.checked)} />
+              Short Breaks
+            </label>
+          </div>
+          <p className="text-muted" style={{ fontSize: '0.7rem', marginTop: '0.25rem' }}>
+            Checked items count toward long and Mega Break trigger thresholds when those activities are present.
+          </p>
+        </div>
       )}
 
       {/* Break Spacing - prevents back-to-back breaks (e.g. long break right after/before a short break) */}
@@ -846,15 +1080,16 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
           type="number"
           className="form-input"
           value={formData.minBreakGapMinutes ?? 0}
+          disabled={!formData.longBreakEnabled && !formData.megaBreak?.enabled}
           onChange={(e) => handleChange('minBreakGapMinutes', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
           onBlur={(e) => !e.target.value && handleChange('minBreakGapMinutes', 0)}
           min="0"
         />
         <p className="text-muted" style={{ fontSize: '0.7rem', marginTop: '0.25rem' }}>
-          Prevents two breaks firing back-to-back. If a long break is due but a short break just happened
-          within this gap, the long break is deferred. If the flow reaches a short break but a long break
-          just happened within this gap, that short break is skipped. Set to 0 to disable.
+          Prevents two breaks firing back-to-back. A due Long or Mega Break is deferred after a recent
+          lower-tier break; a flow Short Break is skipped after a recent Long or Mega Break. Set to 0 to disable.
         </p>
+        {!formData.longBreakEnabled && !formData.megaBreak?.enabled && <p className="text-muted">Enable Long or Mega Breaks to use break spacing.</p>}
         {scheduleMode === 'rule-based' &&
           (formData.minBreakGapMinutes ?? 0) > 0 &&
           (formData.minBreakGapMinutes ?? 0) >= (formData.shortBreakEveryMinutes ?? 60) && (
@@ -881,10 +1116,10 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
             checked={formData.strictModeEnabled ?? true}
             onChange={(e) => handleChange('strictModeEnabled', e.target.checked)}
           />
-          Enable Strict Mode
+          Enable Strict Mode for activities and transitions
         </label>
         <p className="text-muted" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
-          In strict mode, overlays cannot be dismissed early (must wait for timer)
+          Activity and transition overlays cannot be dismissed early. Configure each break's Strict setting above.
         </p>
       </div>
 
@@ -896,10 +1131,10 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
             checked={formData.noSkipEnabled ?? false}
             onChange={(e) => handleChange('noSkipEnabled', e.target.checked)}
           />
-          Disable Skip
+          Disable activity skip
         </label>
         <p className="text-muted" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
-          Prevents skipping to the next activity in the flow
+          Prevents skipping work activities and transitions. Each break has its own Skip setting above.
         </p>
       </div>
 
@@ -918,80 +1153,6 @@ function ScheduleForm({ schedule, onSave, onCancel }: ScheduleFormProps) {
         </p>
       </div>
 
-      {/* Postpone Settings */}
-      <div className="form-group">
-        <label className="form-checkbox">
-          <input
-            type="checkbox"
-            checked={formData.allowPostpone ?? true}
-            onChange={(e) => handleChange('allowPostpone', e.target.checked)}
-          />
-          Allow Postpone
-        </label>
-      </div>
-      {formData.allowPostpone && (
-        <>
-          <div className="form-group">
-            <label className="form-label">Postpone durations</label>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-              {POSTPONE_DURATION_PRESETS.map((minutes) => {
-                const selected = normalizePostponeDurationOptions(formData.postponeOptionsMinutes).includes(minutes);
-                return (
-                  <button
-                    key={minutes}
-                    type="button"
-                    className={`btn ${selected ? 'btn-primary' : 'btn-secondary'}`}
-                    aria-pressed={selected}
-                    onClick={() => togglePostponePreset(minutes)}
-                  >
-                    {minutes === 60 ? '1 hr' : `${minutes} min`}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-          <div className="form-group">
-            <label className="form-label">Max Postpones Per Day</label>
-            <input
-              type="number"
-              className="form-input"
-              value={formData.maxPostponesPerDay ?? 3}
-              onChange={(e) => handleChange('maxPostponesPerDay', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-              onBlur={(e) => !e.target.value && handleChange('maxPostponesPerDay', 0)}
-              min="0"
-              max={MAX_DAILY_ACTION_COUNT}
-            />
-          </div>
-          <div className="form-group">
-            <label className="form-label">Max Break Skips Per Day</label>
-            <input
-              type="number"
-              className="form-input"
-              value={formData.maxSkipsPerDay ?? 2}
-              onChange={(e) => handleChange('maxSkipsPerDay', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-              onBlur={(e) => !e.target.value && handleChange('maxSkipsPerDay', 0)}
-              min="0"
-              max={MAX_DAILY_ACTION_COUNT}
-            />
-          </div>
-        </>
-      )}
-
-      <div className="form-group">
-        <label className="form-label">Max transition postponements per day</label>
-        <input
-          type="number"
-          className="form-input"
-          value={formData.maxTransitionExtensionsPerDay ?? 3}
-          onChange={(e) => handleChange('maxTransitionExtensionsPerDay', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
-          onBlur={(e) => !e.target.value && handleChange('maxTransitionExtensionsPerDay', 0)}
-          min="0"
-          max={MAX_TRANSITION_EXTENSIONS_PER_DAY}
-        />
-        <p className="text-muted" style={{ fontSize: '0.72rem', marginTop: '0.25rem' }}>
-          Limits how many times you can continue the current activity before a sit/stand transition. Maximum {MAX_TRANSITION_EXTENSIONS_PER_DAY} per day.
-        </p>
-      </div>
 
       {/* ── Focus Sessions ── */}
       <div className="form-group" style={{ borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem', marginTop: '0.5rem' }}>

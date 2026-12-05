@@ -51,6 +51,13 @@ export function needsMigration(): boolean {
       return false;
     }
 
+    // The durable store also uses config.json. Never rename a modern store
+    // merely because it has no work schedules (discipline can run independently).
+    const existingConfig = JSON.parse(fs.readFileSync(legacyPath, 'utf-8'));
+    if (typeof existingConfig.schemaVersion === 'number' && !existingConfig.sessionState) {
+      return false;
+    }
+
     // Check if already migrated (backup file exists)
     const backupPath = legacyPath + '.migrated';
     if (fs.existsSync(backupPath)) {

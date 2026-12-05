@@ -3,15 +3,16 @@
  * Handles communication between main and renderer processes
  */
 
-import { ipcMain } from 'electron';
+import { ipcMain, dialog } from 'electron';
 import { IPC_CHANNELS } from '../shared/types';
-import configService from '../core/configService';
+import configService, { configStore } from '../core/configService';
+import { validateDisciplineSession } from '../shared/discipline';
 import { getTimerEngine } from '../core/timerEngine';
 import { getOfficeFocusLockService } from '../core/officeFocusLockService';
 import { getRestBlockService } from '../core/restBlockService';
-import { showMainWindow, closeOverlay, showOverlay, hideMainWindow, onMainWindowHealthCheckResponse } from './windowManager';
+import { showMainWindow, closeOverlay, showOverlay, hideMainWindow, onMainWindowHealthCheckResponse, getMainWindow, getOverlayWindow, isOverlayStrict, sendToAll } from './windowManager';
 import { getOverlayPolicy, OverlayPolicyInput, isBreakOrTransitionPhase } from '../core/overlayPolicy';
-import { getFocusLockdownState, isFocusLockdownActive } from './focusLockdown';
+import { getFocusLockdownState, isFocusLockdownActive, exitFocusLockdown } from './focusLockdown';
 import { getFocusSessionService } from '../core/focusSessionService';
 import { app } from 'electron';
 import { getOverlaySyncService, OVERLAY_SYNC_CHANNELS } from '../core/overlaySync';
@@ -19,6 +20,11 @@ import { syncLoginItemWithSettings } from './autostart';
 import { getOverlayWatchdog } from '../core/watchdog';
 import logger from '../core/logger';
 import { clearPauseReminderFlag, isPauseReminderShowing } from './pauseReminderState';
+import { importantInterruption } from '../core/importantInterruption';
+import { googleCalendar } from './googleCalendar';
+import { plannedAccess } from '../core/plannedAccess';
+import type { PlannedAccess } from '../shared/calendarAccess';
+import { EMERGENCY_QUESTION_COUNT, EMERGENCY_TIME_LIMIT_MS, EmergencyMathQuestion, generateEmergencyQuestions } from '../shared/emergencyMath';
 import {
   getActivityLogEntries,
   clearActivityLog,
@@ -26,17 +32,142 @@ import {
   logSessionPaused,
   logSessionResumed,
   logBreakPostponed,
-  logBreakSkipped,
   logFlowShuffled,
   logFlowReversed,
   logFlowOrderApplied,
+  logActionUndone,
 } from '../core/activityLogService';
 
 /**
  * Register all IPC handlers
  */
-export function registerIpcHandlers(): void {
+export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resolve()): void {
   const timerEngine = getTimerEngine();
+  const challenges = new Map<number, { questions: EmergencyMathQuestion[]; index: number; expiresAt: number }>();
+  const challengeSenders = new Set<number>();
+
+  ipcMain.handle('emergency:begin-challenge', (event, previous: unknown) => {
+    if (getOverlayWindow()?.webContents.id !== event.sender.id) throw new Error('Emergency access must be started from the active overlay.');
+    const history = Array.isArray(previous) ? previous.filter((value): value is string => typeof value === 'string' && value.length <= 200).slice(-300) : [];
+    let questions: EmergencyMathQuestion[];
+    try { questions = generateEmergencyQuestions(history); } catch { questions = generateEmergencyQuestions(); }
+    const senderId = event.sender.id;
+    challenges.set(senderId, { questions, index: 0, expiresAt: Date.now() + EMERGENCY_TIME_LIMIT_MS });
+    if (!challengeSenders.has(senderId)) {
+      challengeSenders.add(senderId);
+      event.sender.once('destroyed', () => { challenges.delete(senderId); challengeSenders.delete(senderId); });
+    }
+    return { prompt: questions[0].prompt, index: 0, total: EMERGENCY_QUESTION_COUNT, timeLimitMs: EMERGENCY_TIME_LIMIT_MS };
+  });
+  ipcMain.handle('emergency:answer-challenge', (event, answer: unknown) => {
+    const challenge = challenges.get(event.sender.id);
+    if (!challenge || challenge.index >= challenge.questions.length) throw new Error('Start the emergency challenge first.');
+    if (Date.now() >= challenge.expiresAt) {
+      challenges.delete(event.sender.id);
+      return { correct: false, index: 0, total: EMERGENCY_QUESTION_COUNT, complete: false, expired: true };
+    }
+    const correct = typeof answer === 'number' && Number.isSafeInteger(answer) && answer === challenge.questions[challenge.index].answer;
+    if (correct) challenge.index++;
+    return { correct, prompt: challenge.questions[challenge.index]?.prompt, index: challenge.index, total: challenge.questions.length, complete: challenge.index === challenge.questions.length };
+  });
+  ipcMain.handle('emergency:cancel-challenge', event => { challenges.delete(event.sender.id); });
+
+  ipcMain.handle('planned-access:get', () => ({ windows: plannedAccess.list(), promptedDate: plannedAccess.promptedDate() }));
+  const ensurePlanningAvailable = (senderId: number) => {
+    if (getMainWindow()?.webContents.id !== senderId || (!importantInterruption.get() && (isFocusLockdownActive() || getRestBlockService().isStrictDisciplineActive() || (getOverlayWindow()?.isVisible() && isOverlayStrict())))) {
+      throw new Error('Plan commitments before a strict overlay starts.');
+    }
+  };
+  ipcMain.handle('planned-access:add', (event, reason: PlannedAccess['reason'], start: number, end: number) => { ensurePlanningAvailable(event.sender.id); plannedAccess.add(reason, start, end); });
+  ipcMain.handle('planned-access:remove', (event, id: string) => { ensurePlanningAvailable(event.sender.id); if (typeof id !== 'string') throw new Error('Invalid commitment.'); plannedAccess.remove(id); });
+  ipcMain.handle('planned-access:prompted', (_event, date: string) => { if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid date.'); plannedAccess.markPrompted(date); });
+
+  ipcMain.handle('google-calendar:status', async () => { await calendarReady; return googleCalendar.status(); });
+  ipcMain.handle('google-calendar:choose-client', async () => {
+    await calendarReady;
+    const result = await dialog.showOpenDialog({ title: 'Choose Google Desktop OAuth client', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] });
+    if (result.canceled || !result.filePaths[0]) return false;
+    await googleCalendar.configureClient(result.filePaths[0]);
+    return true;
+  });
+  ipcMain.handle('google-calendar:connect', async () => { await calendarReady; await googleCalendar.connect(); });
+  ipcMain.handle('google-calendar:disconnect', async (_event, email: unknown) => {
+    await calendarReady;
+    if (typeof email !== 'string') throw new Error('Invalid account.');
+    return googleCalendar.disconnect(email);
+  });
+  ipcMain.handle('google-calendar:refresh', async () => { await calendarReady; await googleCalendar.refresh(); });
+
+  ipcMain.handle(IPC_CHANNELS.GET_INTERRUPTION, () => importantInterruption.get());
+  ipcMain.handle(IPC_CHANNELS.END_INTERRUPTION, () => { if (importantInterruption.get()?.source !== 'calendar-or-planned') importantInterruption.end(); });
+  ipcMain.handle(IPC_CHANNELS.START_INTERRUPTION, () => { throw new Error('Plan an interview or assignment in the daily check-in, or connect Google Calendar.'); });
+
+  ipcMain.handle(IPC_CHANNELS.EMERGENCY_ACCESS, (_event, edit: boolean) => {
+    const challenge = challenges.get(_event.sender.id);
+    if (!challenge || challenge.index !== EMERGENCY_QUESTION_COUNT) throw new Error('Answer all emergency questions first.');
+    challenges.delete(_event.sender.id);
+    const rest = getRestBlockService();
+    const focus = getFocusSessionService();
+    const office = getOfficeFocusLockService();
+    const wasDiscipline = rest.isDisciplineActive();
+    const wasScheduledFocus = focus.isActive();
+    const state = timerEngine.getState();
+    const wasFocus = focus.isActive() || office.isActive() || state.isFocusSessionActive || isFocusLockdownActive();
+    if (!wasDiscipline && !wasFocus) return { released: false };
+    const disciplineId = wasDiscipline ? rest.getState().presetId : null;
+    const schedule = timerEngine.getCurrentSchedule();
+    const scheduleId = schedule?.id ?? state.activeScheduleId;
+    const now = Date.now();
+    // Persist currently overlapping occurrences before releasing the screen.
+    rest.dismissCurrentOccurrences(now);
+    const schedules = configStore.getSchedules().filter(item => item.enabled);
+    if (schedule && !schedules.some(item => item.id === schedule.id)) schedules.push(schedule);
+    for (const item of schedules) focus.dismissCurrentOccurrences(item, now);
+    if (rest.isActive()) rest.stopForEmergency();
+    focus.forceEnd();
+    if (office.isActive()) office.stop();
+    const main = getMainWindow();
+    if (main && isFocusLockdownActive()) exitFocusLockdown(main);
+    timerEngine.clearFocusSessionState();
+    if (timerEngine.getState().currentPhase !== 'idle') timerEngine.pause();
+    configStore.setEmergencyRecoveryPaused(timerEngine.getState().isPaused);
+    clearPauseReminderFlag();
+    closeOverlay();
+    sendToAll(IPC_CHANNELS.FOCUS_LOCKDOWN_CHANGED, getFocusLockdownState());
+    sendToAll(IPC_CHANNELS.FOCUS_SESSION_CHANGED, { isActive: false, activeSession: null });
+    if (edit === true) {
+      const route = wasDiscipline ? `/discipline${disciplineId ? `?edit=${encodeURIComponent(disciplineId)}` : ''}`
+        : wasScheduledFocus && scheduleId ? `/schedules?edit=${encodeURIComponent(scheduleId)}` : '/';
+      showMainWindow();
+      const target = getMainWindow();
+      if (target) {
+        const navigate = () => { if (!target.isDestroyed()) target.webContents.send(IPC_CHANNELS.NAVIGATE_TO, route); };
+        if (target.webContents.isLoading()) target.webContents.once('did-finish-load', navigate);
+        else navigate();
+      }
+    }
+    return { released: true };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.GET_DISCIPLINE_SESSIONS, () => configStore.getDisciplineSessions());
+  ipcMain.handle(IPC_CHANNELS.GET_DISMISSED_DISCIPLINE, () => getRestBlockService().getDismissedOccurrences());
+  ipcMain.handle(IPC_CHANNELS.START_DISMISSED_DISCIPLINE, (_event, id: string) => {
+    if (typeof id !== 'string') throw new Error('Invalid Discipline session.');
+    getRestBlockService().startDismissedOccurrence(id);
+  });
+  ipcMain.handle(IPC_CHANNELS.SAVE_DISCIPLINE_SESSION, (_event, session) => {
+    if (getRestBlockService().isDisciplineActive()) throw new Error('End the current discipline session before editing sessions.');
+    validateDisciplineSession(session);
+    configStore.saveDisciplineSession({ ...session, name: session.name.trim() });
+    getRestBlockService().preserveDismissalAfterEdit(session);
+    getRestBlockService().checkDiscipline();
+    return configStore.getDisciplineSessions();
+  });
+  ipcMain.handle(IPC_CHANNELS.DELETE_DISCIPLINE_SESSION, (_event, id: string) => {
+    if (getRestBlockService().isDisciplineActive()) throw new Error('End the current discipline session before deleting sessions.');
+    configStore.deleteDisciplineSession(id);
+    return configStore.getDisciplineSessions();
+  });
 
   // Config handlers
   ipcMain.handle(IPC_CHANNELS.GET_CONFIG, () => {
@@ -44,6 +175,7 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.SAVE_CONFIG, (_event, config) => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     configService.saveConfig(config);
     // Apply autostart immediately when settings are saved
     const generalSettings = config?.generalSettings;
@@ -59,6 +191,7 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.SAVE_SCHEDULE, (_event, schedule) => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     if (isFocusLockdownActive() || getFocusSessionService().isActive()) {
       logger.warn('IPC', 'SAVE_SCHEDULE blocked — scheduled focus session is active');
       throw new Error('Schedule changes are blocked while a Focus Session is active.');
@@ -69,6 +202,7 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.DELETE_SCHEDULE, (_event, id) => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     if (isFocusLockdownActive() || getFocusSessionService().isActive()) {
       logger.warn('IPC', 'DELETE_SCHEDULE blocked — scheduled focus session is active', { id });
       throw new Error('Schedule changes are blocked while a Focus Session is active.');
@@ -86,10 +220,7 @@ export function registerIpcHandlers(): void {
 
   // Timer control handlers
   ipcMain.handle(IPC_CHANNELS.PAUSE, () => {
-    if (isFocusLockdownActive()) {
-      logger.warn('IPC', 'PAUSE blocked — focus session is active');
-      return;
-    }
+    if (getRestBlockService().isDisciplineActive()) return false;
     const state = timerEngine.getState();
     timerEngine.pause();
     logSessionPaused(state.currentPhase, (timerEngine as any).currentSchedule?.name);
@@ -100,12 +231,15 @@ export function registerIpcHandlers(): void {
       && state.currentFlowStepIndex !== undefined
       ? schedule.flowSteps[state.currentFlowStepIndex]
       : undefined;
-    if (!isBreakOrTransitionPhase(state.currentPhase, currentFlowStep)) {
+    if (!isFocusLockdownActive() && !getFocusSessionService().isActive()
+      && !state.isFocusSessionActive && !getOfficeFocusLockService().isActive()
+      && !isBreakOrTransitionPhase(state.currentPhase, currentFlowStep)) {
       closeOverlay();
     }
   });
 
   ipcMain.handle(IPC_CHANNELS.RESUME, () => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     const preResumeState = timerEngine.getState();
     const pausedForMs = preResumeState.pausedAt ? Date.now() - preResumeState.pausedAt : undefined;
     timerEngine.resume();
@@ -147,18 +281,16 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.PAUSE_FOR_DURATION, (_event, minutes: number) => {
-    if (isFocusLockdownActive()) {
-      logger.warn('IPC', 'PAUSE_FOR_DURATION blocked — focus lockdown is active');
-      return;
-    }
+    if (getRestBlockService().isDisciplineActive()) return false;
     timerEngine.pauseForDuration(minutes);
-    // Close overlay when user pauses
-    closeOverlay();
+    if (!isFocusLockdownActive() && !getFocusSessionService().isActive()
+      && !timerEngine.getState().isFocusSessionActive && !getOfficeFocusLockService().isActive()) closeOverlay();
   });
 
   ipcMain.handle(IPC_CHANNELS.POSTPONE, (_event, minutes: number) => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     const state = timerEngine.getState();
-    const result = timerEngine.postpone(minutes);
+    const result = timerEngine.runUndoableAction('Postpone', () => timerEngine.postpone(minutes));
     if (result) {
       logBreakPostponed(minutes, state.currentPhase, (timerEngine as any).currentSchedule?.name);
     }
@@ -166,70 +298,99 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.SKIP_PHASE, () => {
-    const state = timerEngine.getState();
-    timerEngine.skipPhase();
-    logBreakSkipped(state.currentPhase, (timerEngine as any).currentSchedule?.name);
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Skip', () => timerEngine.skipPhase());
   });
 
   ipcMain.handle(IPC_CHANNELS.COMPLETE_PHASE, () => {
-    timerEngine.completePhase();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    timerEngine.runUndoableAction('Complete', () => timerEngine.completePhase());
   });
 
   ipcMain.handle(IPC_CHANNELS.RESET_SESSION, () => {
-    timerEngine.resetSession();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Reset Session', () => timerEngine.resetSession());
   });
 
   ipcMain.handle(IPC_CHANNELS.RESET_TODAY_COUNTERS, () => {
-    timerEngine.resetTodayCounters();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    timerEngine.runUndoableAction('Reset Counters', () => timerEngine.resetTodayCounters());
+  });
+
+  ipcMain.handle(IPC_CHANNELS.GET_UNDO_STATUS, () => timerEngine.getUndoStatus());
+  ipcMain.handle(IPC_CHANNELS.UNDO_LAST_ACTION, () => {
+    if (getRestBlockService().isDisciplineActive()) return false;
+    const status = timerEngine.getUndoStatus();
+    const undone = timerEngine.undoLastAction();
+    if (undone && status) logActionUndone(status.label, timerEngine.getCurrentSchedule()?.name);
+    return undone;
   });
 
   ipcMain.handle(IPC_CHANNELS.SHUFFLE_FLOW, () => {
-    const result = timerEngine.shuffleFlow();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    const result = timerEngine.runUndoableAction('Shuffle', () => timerEngine.shuffleFlow());
     logFlowShuffled(undefined, (timerEngine as any).currentSchedule?.name);
     return result;
   });
 
   ipcMain.handle(IPC_CHANNELS.REVERSE_FLOW, () => {
-    const result = timerEngine.reverseFlow();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    const result = timerEngine.runUndoableAction('Reverse', () => timerEngine.reverseFlow());
     logFlowReversed(undefined, (timerEngine as any).currentSchedule?.name);
     return result;
   });
 
   ipcMain.handle(IPC_CHANNELS.APPLY_FLOW_ORDER, () => {
-    timerEngine.applyFlowOrder();
-    logFlowOrderApplied((timerEngine as any).currentSchedule?.name);
+    if (getRestBlockService().isDisciplineActive()) return false;
+    let applied: boolean;
+    if (isFocusLockdownActive() || getFocusSessionService().isActive()
+      || timerEngine.getState().isFocusSessionActive || getOfficeFocusLockService().isActive()) {
+      applied = timerEngine.runUndoableAction('Apply flow order', () => timerEngine.applyFlowOrder());
+    } else {
+      applied = timerEngine.applyFlowOrder();
+    }
+    if (applied) logFlowOrderApplied((timerEngine as any).currentSchedule?.name);
+    return applied;
   });
 
   ipcMain.handle(IPC_CHANNELS.TRIGGER_PENDING_BREAK_NOW, () => {
-    return timerEngine.triggerPendingBreakNow();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Start pending break', () => timerEngine.triggerPendingBreakNow());
   });
 
   ipcMain.handle(IPC_CHANNELS.START_NEXT_ACTIVITY, () => {
-    return timerEngine.startNextActivity();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Start next activity', () => timerEngine.startNextActivity());
   });
 
   ipcMain.handle(IPC_CHANNELS.RESTART_CURRENT_ACTIVITY, () => {
-    return timerEngine.restartCurrentActivity();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Restart', () => timerEngine.restartCurrentActivity());
   });
 
   ipcMain.handle(IPC_CHANNELS.EXTEND_BREAK, (_event, minutes: number) => {
-    return timerEngine.extendBreak(minutes);
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Extend', () => timerEngine.extendBreak(minutes));
   });
 
   ipcMain.handle(IPC_CHANNELS.DEFER_TRANSITION, (_event, minutes: number) => {
-    return timerEngine.deferTransition(minutes);
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Extend activity', () => timerEngine.deferTransition(minutes));
   });
 
   ipcMain.handle(IPC_CHANNELS.PREPONE_PHASE, (_event, minutes: number) => {
-    return timerEngine.preponePhase(minutes);
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Reduce', () => timerEngine.preponePhase(minutes));
   });
 
   ipcMain.handle(IPC_CHANNELS.RESET_PHASE_DURATION, () => {
-    return timerEngine.resetPhaseDuration();
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Reset duration', () => timerEngine.resetPhaseDuration());
   });
 
   ipcMain.handle(IPC_CHANNELS.START_AD_HOC_BREAK, (_event, durationMinutes: number) => {
-    return timerEngine.startAdHocBreak(durationMinutes);
+    if (getRestBlockService().isDisciplineActive()) return false;
+    return timerEngine.runUndoableAction('Start break', () => timerEngine.startAdHocBreak(durationMinutes));
   });
 
   // Window control handlers
@@ -251,8 +412,11 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.DISMISS_PAUSE_REMINDER, () => {
+    if (getRestBlockService().isDisciplineActive()) return false;
+    clearPauseReminderFlag();
     if (isFocusLockdownActive()) {
-      logger.warn('IPC', 'DISMISS_PAUSE_REMINDER blocked — focus session is active');
+      // Dismissing a reminder reveals the focus overlay; it must not unlock
+      // the screen or leave an invisible reminder forcing the window open.
       return;
     }
     const syncService = getOverlaySyncService();
@@ -264,6 +428,7 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.DISMISS_WATER_REMINDER, () => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     timerEngine.dismissWaterReminder();
     const state = timerEngine.getState();
     const schedule = timerEngine.getCurrentSchedule();
@@ -322,6 +487,7 @@ export function registerIpcHandlers(): void {
   const officeFocusLockService = getOfficeFocusLockService();
 
   ipcMain.handle(IPC_CHANNELS.START_OFFICE_FOCUS_LOCK, (_event, label: string, durationMinutes: number, isStrictMode: boolean = false, focusSessionMode: 'strict' | 'semi-strict' | null = null) => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     if (isFocusLockdownActive() || getFocusSessionService().isActive()) {
       const reason = 'Another Focus Session is already active.';
       logger.warn('IPC', 'START_OFFICE_FOCUS_LOCK blocked — focus lockdown is active', { reason });
@@ -593,6 +759,7 @@ export function registerIpcHandlers(): void {
 
   // Dev mode: Clear all data (config + session)
   ipcMain.handle(IPC_CHANNELS.DEV_CLEAR_ALL_DATA, () => {
+    if (getRestBlockService().isDisciplineActive()) return false;
     if (process.env.NODE_ENV !== 'development') {
       return { success: false, message: 'Only available in dev mode' };
     }

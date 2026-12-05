@@ -191,7 +191,7 @@ export function validateRuntimeState(
     } else {
       // Check 2: phase matches flow step (except during long-break)
       const expectedPhase = flowSteps[index].type;
-      if (state.currentPhase !== expectedPhase && state.currentPhase !== 'long-break') {
+      if (state.currentPhase !== expectedPhase && state.currentPhase !== 'long-break' && state.currentPhase !== 'mega-break') {
         warnings.push(`currentPhase (${state.currentPhase}) != flowSteps[${index}] (${expectedPhase})`);
       }
     }
@@ -221,7 +221,7 @@ export function validateRuntimeState(
     }
     
     // Pending break must be a break type
-    const breakPhases: PhaseType[] = ['short-break', 'long-break'];
+    const breakPhases: PhaseType[] = ['short-break', 'long-break', 'mega-break'];
     if (!breakPhases.includes(state.postponedPhase)) {
       warnings.push(`postponedPhase (${state.postponedPhase}) is not a break type`);
     }
@@ -301,7 +301,7 @@ export function attemptSafeRecovery(
   
   // Case 2: phase doesn't match index
   const expectedPhase = flowSteps[currentIndex].type;
-  if (state.currentPhase !== expectedPhase && state.currentPhase !== 'long-break') {
+  if (state.currentPhase !== expectedPhase && state.currentPhase !== 'long-break' && state.currentPhase !== 'mega-break') {
     // Index might be wrong, try to find correct index for current phase
     const correctIndex = flowSteps.findIndex(s => s.type === state.currentPhase);
     if (correctIndex !== -1) {

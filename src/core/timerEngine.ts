@@ -1,12 +1,13 @@
+import { withTwoMinutePostpone } from '../shared/types';
 /**
  * RhythmDesk Timer Engine
  * Core business logic for tracking work phases, breaks, and transitions
  * 
  * IMPORTANT RULES:
  * - Cumulative work time = sit + stand + transitions + short breaks
- * - Only long breaks reset cumulative work time
- * - Long breaks trigger based on cumulative work time threshold
- * - Long break has highest priority, then short break, then transition
+ * - Long and Mega breaks reset lower-tier break clocks, not cumulative work time
+ * - Long and Mega breaks trigger from cumulative work time
+ * - Mega Break has highest break priority, then Long, then Short
  * - Paused/postponed time does NOT count toward cumulative time
  */
 
@@ -19,9 +20,9 @@ import {
   TimerTick,
   BreakType,
   BreakProgress,
+  UndoStatus,
   ConfiguredDurations,
   FlowStep,
-  FocusSessionMode,
   DeferredTransitionState,
   INITIAL_BREAK_SKIP_COUNTS,
   INITIAL_POSTPONE_COUNTS,
@@ -30,6 +31,7 @@ import {
   boundedDailyActionLimit,
   MAX_TRANSITION_EXTENSIONS_PER_DAY,
   hasDailyActionCapacity,
+  normalizeTransitionExtensionOptions,
 } from '../shared/types';
 import { getOfficeFocusLockService } from './officeFocusLockService';
 import { getFocusSessionService } from './focusSessionService';
@@ -40,7 +42,7 @@ import {
   getTodayDateString,
 } from '../shared/timeUtils';
 import { TIMER_TICK_INTERVAL_MS, SIMULATE_MODE_SPEED } from '../shared/constants';
-import configService from './configService';
+import configService, { configStore } from './configService';
 import { resolveActiveSchedule } from './scheduleResolver';
 import { phaseToBreakType, getMaxPostponesForBreakType } from './overlayPolicy';
 import logger from './logger';
@@ -90,9 +92,32 @@ import {
 } from './runtimeInvariants';
 import { trace } from './traceLogger';
 import { getPhaseDisplayLabel } from './displayLabels';
+import { logBreakSkipped } from './activityLogService';
 
 const TIME_JUMP_THRESHOLD_MS = 5000; // 5 seconds - indicates sleep/wake or time jump
 const STATE_SAVE_DEBOUNCE_MS = 5000; // Save state every 5 seconds max
+const UNDO_WINDOW_MS = 10_000;
+const FOCUS_ACTIVITY_ACTIONS = new Set([
+  'startNextActivity', 'pauseForDuration', 'extendPhase', 'deferTransition',
+  'resetPhaseDuration', 'preponePhase', 'startAdHocBreak', 'triggerPendingBreakNow',
+  'postpone', 'skipPhase', 'completePhase', 'restartCurrentActivity',
+  'resetSession', 'resetTodayCounters', 'shuffleFlow', 'reverseFlow', 'applyFlowOrder',
+]);
+
+interface UndoSnapshot {
+  state: SessionState;
+  schedule: Schedule | null;
+  runtimeFlowSnapshot: FlowStep[] | null;
+  preBreakPhase: PhaseType | null;
+  focusIdentity: string;
+}
+
+interface UndoEntry {
+  label: string;
+  expiresAt: number;
+  before: UndoSnapshot;
+  after: UndoSnapshot;
+}
 
 export class TimerEngine extends EventEmitter {
   private state: SessionState;
@@ -104,6 +129,7 @@ export class TimerEngine extends EventEmitter {
   private stateChanged: boolean = false;
   // Track the phase we were in before a break interrupted
   private preBreakPhase: PhaseType | null = null;
+  private undoEntry: UndoEntry | null = null;
   
   // PHASE 1.5: Frozen flow snapshot for active runtime
   // This prevents config edits from leaking into active session
@@ -192,28 +218,18 @@ export class TimerEngine extends EventEmitter {
     return { allowed: true };
   }
 
-  /** User actions that mutate the timer are locked during any Focus mode. */
+  /** Focus and Discipline protect session-level changes. */
   private isFocusLocked(): boolean {
-    return this.state.isFocusSessionActive
+    return getRestBlockService().isDisciplineActive() || this.state.isFocusSessionActive
       || getFocusSessionService().isActive()
       || getOfficeFocusLockService().isActive();
   }
 
-  private getFocusSessionMode(): FocusSessionMode | null {
-    return getFocusSessionService().getActiveSession()?.mode
-      ?? getOfficeFocusLockService().getState().focusSessionMode
-      ?? null;
-  }
-
-  private isSemiStrictFocusSession(): boolean {
-    return this.getFocusSessionMode() === 'semi-strict';
-  }
-
   private blockIfFocusLocked(action: string): boolean {
+    if (getRestBlockService().isDisciplineActive()) return true;
+    // Activity controls do not change ownership or timing of the focus lock.
+    if (FOCUS_ACTIVITY_ACTIONS.has(action)) return false;
     if (!this.isFocusLocked()) return false;
-    if (this.isSemiStrictFocusSession() && (action === 'skipPhase' || action === 'postpone')) {
-      return false;
-    }
     logger.warn('TimerEngine', `${action} blocked — focus mode is active`);
     return true;
   }
@@ -225,6 +241,94 @@ export class TimerEngine extends EventEmitter {
     this.validateAndResetDailyCounters();
     this.recoverStateFromTimestamps();
     this.setupPowerMonitor();
+  }
+
+  private captureUndoSnapshot(): UndoSnapshot {
+    const office = getOfficeFocusLockService().getState();
+    return {
+      state: structuredClone(this.state),
+      schedule: this.currentSchedule ? structuredClone(this.currentSchedule) : null,
+      runtimeFlowSnapshot: this.runtimeFlowSnapshot ? structuredClone(this.runtimeFlowSnapshot) : null,
+      preBreakPhase: this.preBreakPhase,
+      focusIdentity: JSON.stringify([this.state.isFocusSessionActive, this.state.activeFocusSessionId,
+        this.state.focusSessionEndsAt, office.isActive, office.startedAt, office.durationMs]),
+    };
+  }
+
+  runUndoableAction<T>(label: string, action: () => T): T {
+    const before = this.captureUndoSnapshot();
+    const result = action();
+    const after = this.captureUndoSnapshot();
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      this.undoEntry = { label, expiresAt: Date.now() + UNDO_WINDOW_MS, before, after };
+    }
+    return result;
+  }
+
+  private isUndoValid(entry: UndoEntry): boolean {
+    if (Date.now() >= entry.expiresAt || getRestBlockService().isDisciplineActive()) return false;
+    const currentFocus = this.captureUndoSnapshot().focusIdentity;
+    if (currentFocus !== entry.after.focusIdentity || currentFocus !== entry.before.focusIdentity) return false;
+    if (this.state.activeScheduleId !== entry.after.state.activeScheduleId) return false;
+    if (this.state.phaseStartedAt !== entry.after.state.phaseStartedAt) return false;
+    if (!entry.before.state.isPaused && entry.before.state.phaseEndsAt > 0
+      && Date.now() >= entry.before.state.phaseEndsAt) return false;
+    if (entry.before.state.isPostponed && entry.before.state.postponedUntil
+      && Date.now() >= entry.before.state.postponedUntil) return false;
+
+    const currentState = { ...this.state, phaseRemainingMs: 0, cumulativeWorkTimeMs: 0 };
+    const afterState = { ...entry.after.state, phaseRemainingMs: 0, cumulativeWorkTimeMs: 0 };
+    if (JSON.stringify(currentState) !== JSON.stringify(afterState)) return false;
+    const savedSchedule = configService.getSchedules().find(s => s.id === entry.after.schedule?.id) ?? null;
+    return JSON.stringify(savedSchedule) === JSON.stringify(entry.after.schedule);
+  }
+
+  getUndoStatus(): UndoStatus | null {
+    if (!this.undoEntry) return null;
+    if (!this.isUndoValid(this.undoEntry)) {
+      this.undoEntry = null;
+      return null;
+    }
+    return { label: this.undoEntry.label, expiresAt: this.undoEntry.expiresAt };
+  }
+
+  undoLastAction(): boolean {
+    const entry = this.undoEntry;
+    if (!entry || !this.isUndoValid(entry)) {
+      this.undoEntry = null;
+      return false;
+    }
+    this.undoEntry = null;
+    const now = Date.now();
+    const previousPhase = this.state.currentPhase;
+    const currentWorkDelta = Math.max(0,
+      this.state.cumulativeWorkTimeMs - entry.after.state.cumulativeWorkTimeMs);
+    this.state = structuredClone(entry.before.state);
+    if (this.isWorkPhase(this.state.currentPhase)
+      && this.isWorkPhase(entry.after.state.currentPhase)) {
+      this.state.cumulativeWorkTimeMs += currentWorkDelta;
+    }
+    this.state.phaseRemainingMs = this.state.isPaused
+      ? entry.before.state.phaseRemainingMs
+      : Math.max(0, this.state.phaseEndsAt - now);
+    this.currentSchedule = entry.before.schedule ? structuredClone(entry.before.schedule) : null;
+    this.runtimeFlowSnapshot = entry.before.runtimeFlowSnapshot
+      ? structuredClone(entry.before.runtimeFlowSnapshot) : null;
+    this.preBreakPhase = entry.before.preBreakPhase;
+
+    if (JSON.stringify(entry.before.schedule) !== JSON.stringify(entry.after.schedule)
+      && this.currentSchedule) {
+      configService.saveSchedule(this.currentSchedule);
+      this.emit('scheduleChange', this.currentSchedule);
+    }
+    this.lastTickTime = now;
+    this.saveStateImmediately();
+    if (previousPhase !== this.state.currentPhase) {
+      this.emit('phaseChange', { prevPhase: previousPhase, newPhase: this.state.currentPhase });
+    }
+    this.emitTick();
+    logger.info('TimerEngine', 'Undid dashboard action', { action: entry.label });
+    return true;
   }
 
   /**
@@ -332,7 +436,7 @@ export class TimerEngine extends EventEmitter {
         this.state.isPostponed = false;
         this.state.postponedUntil = null;
         if (this.state.postponedPhase) {
-          this.startPhase(this.state.postponedPhase);
+          this.startPostponedBreak(this.state.postponedPhase);
         }
         this.state.postponedPhase = null;
         this.state.postponedBreakType = null;
@@ -399,6 +503,14 @@ export class TimerEngine extends EventEmitter {
       this.state.breakSkipCountsToday = { ...INITIAL_BREAK_SKIP_COUNTS };
       changed = true;
     }
+    if (this.state.postponeCountsToday.megaBreak === undefined) {
+      this.state.postponeCountsToday.megaBreak = 0;
+      changed = true;
+    }
+    if (this.state.breakSkipCountsToday.megaBreak === undefined) {
+      this.state.breakSkipCountsToday.megaBreak = 0;
+      changed = true;
+    }
     
     // Reset postpone counts
     if (this.state.postponeResetDate !== today) {
@@ -411,6 +523,7 @@ export class TimerEngine extends EventEmitter {
     if ((this.state.breakCountResetDate ?? '') !== today) {
       this.state.shortBreakCountToday = 0;
       this.state.longBreakCountToday = 0;
+      this.state.megaBreakCountToday = 0;
       this.state.breakSkipCountsToday = { ...INITIAL_BREAK_SKIP_COUNTS };
       this.state.breakCountResetDate = today;
       changed = true;
@@ -493,6 +606,17 @@ export class TimerEngine extends EventEmitter {
     const now = Date.now();
     const realDeltaMs = now - this.lastTickTime;
     this.lastTickTime = now;
+
+    // Away sessions have priority even outside work hours. Do not resolve
+    // schedules, auto-resume, accumulate work, or trigger reminders while away.
+    const blocks = getRestBlockService();
+    const wasDisciplineActive = blocks.isDisciplineActive();
+    blocks.checkDiscipline(now);
+    if (blocks.isDisciplineActive() || wasDisciplineActive) {
+      this.waterReminderLastShownAt = now;
+      this.emitTick();
+      return;
+    }
 
     // Detect time jump (sleep/wake or system time change)
     if (realDeltaMs > TIME_JUMP_THRESHOLD_MS) {
@@ -584,37 +708,15 @@ export class TimerEngine extends EventEmitter {
         this.state.postponedPhase = null;
         this.state.postponedBreakType = null;
         
-        // Store current work phase so we can resume after break
-        if (this.isWorkPhase(this.state.currentPhase)) {
-          this.state.interruptedPhase = this.state.currentPhase;
-          this.state.interruptedPhaseRemainingMs = this.state.phaseRemainingMs;
-          this.preBreakPhase = this.state.currentPhase;
-        }
-        
         if (pendingBreak) {
           logger.info('TimerEngine', `Postponed break triggering: ${pendingBreak}`);
           
-          // Increment break counter (was missing — caused Dashboard to show 0 breaks)
-          if (pendingBreak === 'short-break') {
-            this.state.shortBreakCountToday = (this.state.shortBreakCountToday ?? 0) + 1;
-          } else if (pendingBreak === 'long-break') {
-            this.state.longBreakCountToday = (this.state.longBreakCountToday ?? 0) + 1;
-          }
-          this.stateChanged = true;
+          // The break was counted when it first became due; replay must not count it again.
           
-          // FIX: Restore flow index to the break step BEFORE startPhase so that
-          // getPhaseDurationMs reads the correct duration from the flow step,
-          // not the rule-based fallback (which defaults to 5 min).
-          if (isFlowBasedSchedule(this.currentSchedule!) && this.currentSchedule!.flowSteps) {
-            const breakIndex = findPhaseIndex(this.currentSchedule!.flowSteps, pendingBreak);
-            if (breakIndex !== -1) {
-              this.state.currentFlowStepIndex = breakIndex;
-            }
-          }
           // Reset water reminder timer to prevent back-to-back popups
           this.waterReminderLastShownAt = Date.now();
           // Start the break - this will trigger phaseChange event which shows overlay
-          this.startPhase(pendingBreak);
+          this.startPostponedBreak(pendingBreak);
           this.emitTick();
           this.saveState();
           return;
@@ -664,6 +766,7 @@ export class TimerEngine extends EventEmitter {
         this.state.cumulativeWorkTimeMs = 0;
         this.state.lastShortBreakAtWorkTimeMs = 0;
         this.state.lastLongBreakAtWorkTimeMs = 0;
+        this.state.lastMegaBreakAtWorkTimeMs = 0;
         
         // Initialize flow step index for flow-based schedules
         if (isFlowBasedSchedule(activeSchedule)) {
@@ -731,23 +834,37 @@ export class TimerEngine extends EventEmitter {
 
   /**
    * Check if a break should be triggered based on cumulative work time
-   * Priority: long break > short break
+   * Priority: Mega Break > Long Break > Short Break
    * RULE: Only trigger breaks during sit/stand phases, never during transitions
-   * NOTE: In flow-based mode, only long breaks are triggered as interrupts
+   * NOTE: In flow-based mode, Long and Mega breaks are triggered as interrupts
    *       (short breaks are part of the configured flow)
    */
   private checkBreakTriggers(): void {
     if (!this.currentSchedule) return;
     // Only trigger breaks during actual work phases (sit/stand), not transitions
     if (!this.isWorkPhase(this.state.currentPhase)) return;
-    // Don't trigger new breaks if there's already a postponed break pending
-    if (this.state.isPostponed && this.state.postponedPhase) return;
+    // A higher-tier break may replace a postponed lower-tier break.
 
     const workTimeMs = this.state.cumulativeWorkTimeMs;
     const schedule = this.currentSchedule;
     const isFlowMode = isFlowBasedSchedule(schedule);
 
-    // Check long break first (highest priority) - works in both modes
+    // Mega breaks take priority when multiple thresholds are due.
+    if (schedule.megaBreak?.enabled) {
+      const threshold = minutesToMs(schedule.megaBreak.everyMinutes);
+      const since = workTimeMs - (this.state.lastMegaBreakAtWorkTimeMs ?? 0);
+      if (since >= threshold) {
+        const gapMs = minutesToMs(schedule.minBreakGapMinutes ?? 0);
+        const lastOtherBreak = Math.max(this.state.lastShortBreakAtWorkTimeMs, this.state.lastLongBreakAtWorkTimeMs);
+        if (!isWithinBreakGap(workTimeMs, lastOtherBreak, gapMs)) {
+          this.triggerBreak('mega-break');
+          return;
+        }
+        return;
+      }
+    }
+
+    // Check long break next - works in both modes
     const longBreakEnabled = schedule.longBreak?.enabled ?? schedule.longBreakEnabled ?? false;
     if (longBreakEnabled) {
       const longBreakEvery = schedule.longBreak?.everyMinutes ?? schedule.longBreakEveryMinutes ?? 150;
@@ -757,27 +874,14 @@ export class TimerEngine extends EventEmitter {
       if (timeSinceLastLongBreak >= longBreakThreshold) {
         // Break spacing: defer long break if a short break happened too recently
         const minGapMs = minutesToMs(schedule.minBreakGapMinutes ?? 0);
-        const timeSinceLastShortBreak = workTimeMs - this.state.lastShortBreakAtWorkTimeMs;
-        // Safety cap: never defer longer than minGapMs beyond the due time.
-        // Without this, if minBreakGapMinutes >= the short break interval, a new
-        // short break always resets timeSinceLastShortBreak before the gap elapses,
-        // deferring the long break forever (stuck showing "due" but never firing).
-        const overdueMs = timeSinceLastLongBreak - longBreakThreshold;
-        
-        if (isWithinBreakGap(workTimeMs, this.state.lastShortBreakAtWorkTimeMs, minGapMs) && overdueMs < minGapMs) {
+        const lastOtherBreak = Math.max(this.state.lastShortBreakAtWorkTimeMs, this.state.lastMegaBreakAtWorkTimeMs ?? 0);
+        if (isWithinBreakGap(workTimeMs, lastOtherBreak, minGapMs)) {
           logger.info('TimerEngine', 'Deferring long break - short break happened too recently', {
-            timeSinceLastShortBreak,
+            timeSinceLastBreak: workTimeMs - lastOtherBreak,
             minGapMs,
-            overdueMs,
           });
+          return;
         } else {
-          if (isWithinBreakGap(workTimeMs, this.state.lastShortBreakAtWorkTimeMs, minGapMs)) {
-            logger.warn('TimerEngine', 'Long break gap deferral exceeded max wait - forcing trigger', {
-              timeSinceLastShortBreak,
-              minGapMs,
-              overdueMs,
-            });
-          }
           this.triggerBreak('long-break');
           return;
         }
@@ -795,7 +899,7 @@ export class TimerEngine extends EventEmitter {
         
         if (timeSinceLastShortBreak >= shortBreakThreshold) {
           const minGapMs = minutesToMs(schedule.minBreakGapMinutes ?? 0);
-          if (isWithinBreakGap(workTimeMs, this.state.lastLongBreakAtWorkTimeMs, minGapMs)) {
+          if (isWithinBreakGap(workTimeMs, Math.max(this.state.lastLongBreakAtWorkTimeMs, this.state.lastMegaBreakAtWorkTimeMs ?? 0), minGapMs)) {
             logger.info('TimerEngine', 'Deferring short break - long break happened too recently', {
               timeSinceLastLongBreak: workTimeMs - this.state.lastLongBreakAtWorkTimeMs,
               minGapMs,
@@ -833,12 +937,12 @@ export class TimerEngine extends EventEmitter {
    * 
    * BREAK CONFLICT POLICY:
    * - Check for conflicts before triggering
-   * - Long break supersedes short break
+   * - Higher-tier breaks supersede lower-tier breaks
    * - Don't stack duplicate breaks
    * 
    * PHASE 1.5 FIX: Also stores interrupted flow index for proper restoration
    */
-  private triggerBreak(breakType: 'short-break' | 'long-break'): void {
+  private triggerBreak(breakType: BreakPhaseType): void {
     // BREAK CONFLICT RESOLUTION: Check for conflicts before triggering
     const breakState = this.getBreakState();
     const resolution = resolveBreakConflict(breakState, breakType);
@@ -867,6 +971,9 @@ export class TimerEngine extends EventEmitter {
           this.state.postponedPhase = null;
           this.state.postponedUntil = null;
           this.state.postponedBreakType = null;
+          this.state.prePostponeWorkPhase = null;
+          this.state.prePostponeWorkPhaseRemainingMs = 0;
+          this.state.prePostponeFlowIndex = undefined;
         }
         break;
         
@@ -900,8 +1007,10 @@ export class TimerEngine extends EventEmitter {
     // Increment break count
     if (breakType === 'short-break') {
       this.state.shortBreakCountToday = (this.state.shortBreakCountToday ?? 0) + 1;
-    } else {
+    } else if (breakType === 'long-break') {
       this.state.longBreakCountToday = (this.state.longBreakCountToday ?? 0) + 1;
+    } else {
+      this.state.megaBreakCountToday = (this.state.megaBreakCountToday ?? 0) + 1;
     }
     this.stateChanged = true;
     
@@ -973,6 +1082,10 @@ export class TimerEngine extends EventEmitter {
     } else if (breakPhase === 'long-break') {
       this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
       this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+    } else if (breakPhase === 'mega-break') {
+      this.state.lastMegaBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+      this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+      this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
     }
 
     const remainingMs = Math.max(0, this.state.interruptedPhaseRemainingMs);
@@ -1023,7 +1136,8 @@ export class TimerEngine extends EventEmitter {
     }
     
     // Handle long break completion (long break is still rule-based interrupt)
-    if (prevPhase === 'long-break') {
+    if (prevPhase === 'long-break' || prevPhase === 'mega-break') {
+      if (prevPhase === 'mega-break') this.state.lastMegaBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
       this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
       // Also reset the short-break reference point: the flow restarts from step 0
       // below, so a full fresh cycle is needed before the next short-break step is
@@ -1148,8 +1262,14 @@ export class TimerEngine extends EventEmitter {
     if (result.nextPhase === 'short-break') {
       const minGapMs = minutesToMs(this.currentSchedule?.minBreakGapMinutes ?? 0);
       const timeSinceLastLongBreak = this.state.cumulativeWorkTimeMs - this.state.lastLongBreakAtWorkTimeMs;
+      const workTimeMs = this.state.cumulativeWorkTimeMs;
+      const schedule = this.currentSchedule;
+      const longDue = (schedule?.longBreak?.enabled ?? schedule?.longBreakEnabled ?? false)
+        && workTimeMs - this.state.lastLongBreakAtWorkTimeMs >= minutesToMs(schedule?.longBreak?.everyMinutes ?? schedule?.longBreakEveryMinutes ?? 150);
+      const megaDue = !!schedule?.megaBreak?.enabled
+        && workTimeMs - (this.state.lastMegaBreakAtWorkTimeMs ?? 0) >= minutesToMs(schedule.megaBreak.everyMinutes);
 
-      if (isWithinBreakGap(this.state.cumulativeWorkTimeMs, this.state.lastLongBreakAtWorkTimeMs, minGapMs)) {
+      if (isWithinBreakGap(workTimeMs, Math.max(this.state.lastLongBreakAtWorkTimeMs, this.state.lastMegaBreakAtWorkTimeMs ?? 0), minGapMs) || longDue || megaDue) {
         logger.info('TimerEngine', 'Skipping flow short-break step - long break happened too recently', {
           timeSinceLastLongBreak,
           minGapMs,
@@ -1214,6 +1334,10 @@ export class TimerEngine extends EventEmitter {
       this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
     } else if (prevPhase === 'long-break') {
       this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+    } else if (prevPhase === 'mega-break') {
+      this.state.lastMegaBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+      this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+      this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
     }
     
     // Use transition model to compute next phase
@@ -1333,6 +1457,27 @@ export class TimerEngine extends EventEmitter {
     this.saveStateImmediately(); // Save immediately on phase change
   }
 
+  private startPostponedBreak(phase: PhaseType): void {
+    if (this.isWorkPhase(this.state.currentPhase)) {
+      this.state.interruptedPhase = this.state.currentPhase;
+      this.state.interruptedPhaseRemainingMs = this.state.phaseRemainingMs;
+      this.state.interruptedFlowIndex = this.state.currentFlowStepIndex;
+      this.preBreakPhase = this.state.currentPhase;
+    }
+    if (this.currentSchedule && isFlowBasedSchedule(this.currentSchedule)) {
+      const flowSteps = this.getRuntimeFlowSteps();
+      if (flowSteps) {
+        const breakIndex = findPhaseIndex(flowSteps, phase);
+        if (breakIndex !== -1) {
+          this.state.currentFlowStepIndex = breakIndex;
+          this.startPhase(phase, getFlowStepDurationMs(flowSteps[breakIndex]));
+          return;
+        }
+      }
+    }
+    this.startPhase(phase);
+  }
+
   /**
    * Get duration for a phase in milliseconds
    * Uses new nested config with fallback to legacy fields
@@ -1342,7 +1487,7 @@ export class TimerEngine extends EventEmitter {
     const schedule = this.currentSchedule;
 
     // Flow-based mode: get duration from current flow step (except for long-break)
-    if (isFlowBasedSchedule(schedule) && phase !== 'long-break') {
+    if (isFlowBasedSchedule(schedule) && phase !== 'long-break' && phase !== 'mega-break') {
       const flowSteps = schedule.flowSteps!;
       const currentIndex = this.state.currentFlowStepIndex ?? 0;
       const currentStep = flowSteps[currentIndex];
@@ -1381,6 +1526,8 @@ export class TimerEngine extends EventEmitter {
           schedule.longBreakDurationMinutes ?? 
           15
         );
+      case 'mega-break':
+        return minutesToMs(schedule.megaBreak?.durationMinutes ?? 30);
       default:
         return 0;
     }
@@ -1395,7 +1542,7 @@ export class TimerEngine extends EventEmitter {
     const schedule = this.currentSchedule;
 
     // For flow-based, we need to look ahead in flow steps
-    if (isFlowBasedSchedule(schedule) && phase !== 'long-break') {
+    if (isFlowBasedSchedule(schedule) && phase !== 'long-break' && phase !== 'mega-break') {
       const flowSteps = schedule.flowSteps!;
       // Find the next occurrence of this phase type in flow
       const currentIndex = this.state.currentFlowStepIndex ?? 0;
@@ -1433,6 +1580,8 @@ export class TimerEngine extends EventEmitter {
           schedule.longBreak?.durationMinutes ?? 
           schedule.longBreakDurationMinutes ?? 15
         );
+      case 'mega-break':
+        return minutesToMs(schedule.megaBreak?.durationMinutes ?? 30);
       default:
         return 0;
     }
@@ -1477,7 +1626,7 @@ export class TimerEngine extends EventEmitter {
    * Long breaks never count (they reset the counter)
    */
   private countsToCumulativeWorkTime(phase: PhaseType): boolean {
-    if (phase === 'long-break' || phase === 'idle') return false;
+    if (phase === 'long-break' || phase === 'mega-break' || phase === 'idle') return false;
     if (phase === 'sit' || phase === 'stand') return true;
     
     const schedule = this.currentSchedule;
@@ -1541,7 +1690,7 @@ export class TimerEngine extends EventEmitter {
       }
       
       // If currently in long break (rule-based interrupt), next is first work phase
-      if (this.state.currentPhase === 'long-break') {
+      if (this.state.currentPhase === 'long-break' || this.state.currentPhase === 'mega-break') {
         const firstWorkIdx = findFirstWorkPhaseIndex(flowSteps);
         return flowSteps[firstWorkIdx]?.type ?? flowSteps[0].type;
       }
@@ -1559,8 +1708,8 @@ export class TimerEngine extends EventEmitter {
    * Pause the timer
    */
   pause(allowDuringFocus = false): void {
-    if (!allowDuringFocus && this.isFocusLocked()) {
-      logger.warn('TimerEngine', 'pause blocked — focus mode is active');
+    if (!allowDuringFocus && getRestBlockService().isDisciplineActive()) {
+      logger.warn('TimerEngine', 'pause blocked — discipline is active');
       return;
     }
     if (this.state.isPaused) return;
@@ -1577,6 +1726,7 @@ export class TimerEngine extends EventEmitter {
    */
   pauseForDuration(minutes: number): void {
     if (this.blockIfFocusLocked('pauseForDuration')) return;
+    if (!Number.isFinite(minutes) || minutes <= 0) return;
     if (this.state.isPaused) return;
     this.state.isPaused = true;
     this.state.pausedAt = Date.now();
@@ -1614,6 +1764,7 @@ export class TimerEngine extends EventEmitter {
     const extendablePhases = [
       'short-break',
       'long-break',
+      'mega-break',
       'sit',
       'stand',
       'custom',
@@ -1658,6 +1809,8 @@ export class TimerEngine extends EventEmitter {
       || this.state.deferredTransition || !this.currentSchedule) {
       return false;
     }
+    if (!this.transitionExtensionEnabled()
+      || !normalizeTransitionExtensionOptions(this.currentSchedule.transitionExtensionOptionsMinutes).includes(minutes)) return false;
     const extensionLimit = boundedDailyActionLimit(this.currentSchedule.maxTransitionExtensionsPerDay, 3, MAX_TRANSITION_EXTENSIONS_PER_DAY);
     if (!hasDailyActionCapacity(this.state.transitionExtensionsToday ?? 0, extensionLimit)) return false;
 
@@ -1711,6 +1864,11 @@ export class TimerEngine extends EventEmitter {
     return true;
   }
 
+  private transitionExtensionEnabled(): boolean {
+    return !!this.currentSchedule && (this.currentSchedule.allowPostpone ?? true)
+      && !this.currentSchedule.strictTransitions;
+  }
+
   /**
    * Reset the current phase duration back to original configured duration.
    * Calculates: newRemaining = originalDuration - elapsed
@@ -1720,7 +1878,7 @@ export class TimerEngine extends EventEmitter {
    */
   resetPhaseDuration(): boolean {
     if (this.blockIfFocusLocked('resetPhaseDuration')) return false;
-    const resettablePhases = ['short-break', 'long-break', 'sit', 'stand', 'custom'];
+    const resettablePhases = ['short-break', 'long-break', 'mega-break', 'sit', 'stand', 'custom'];
     if (!resettablePhases.includes(this.state.currentPhase)) {
       logger.debug('TimerEngine', 'resetPhaseDuration: not in a resettable phase');
       return false;
@@ -1787,7 +1945,7 @@ export class TimerEngine extends EventEmitter {
       return false;
     }
 
-    const preponablePhases = ['short-break', 'long-break', 'sit', 'stand', 'custom'];
+    const preponablePhases = ['short-break', 'long-break', 'mega-break', 'sit', 'stand', 'custom'];
     if (!preponablePhases.includes(this.state.currentPhase)) {
       logger.debug('TimerEngine', 'preponePhase: not in a preponable phase', { 
         currentPhase: this.state.currentPhase 
@@ -1926,23 +2084,10 @@ export class TimerEngine extends EventEmitter {
     this.state.postponedPhase = null;
     this.state.postponedBreakType = null;
 
-    // Store current work phase so we can resume after break (if not already set)
-    if (this.isWorkPhase(this.state.currentPhase)) {
-      this.state.interruptedPhase = this.state.currentPhase;
-      this.state.interruptedPhaseRemainingMs = this.state.phaseRemainingMs;
-      this.preBreakPhase = this.state.currentPhase;
-    }
-
-    // Increment break counter (was missing — caused Dashboard to show 0 breaks)
-    if (pendingBreak === 'short-break') {
-      this.state.shortBreakCountToday = (this.state.shortBreakCountToday ?? 0) + 1;
-    } else if (pendingBreak === 'long-break') {
-      this.state.longBreakCountToday = (this.state.longBreakCountToday ?? 0) + 1;
-    }
-    this.stateChanged = true;
+    // Already counted at the original break start, before it was postponed.
 
     // Start the break immediately - this emits phaseChange which shows the overlay
-    this.startPhase(pendingBreak);
+    this.startPostponedBreak(pendingBreak);
     this.emitTick();
     this.saveState();
 
@@ -1961,10 +2106,13 @@ export class TimerEngine extends EventEmitter {
    * Resume from pause
    */
   resume(allowDuringFocus = false): void {
-    if (!allowDuringFocus && this.isFocusLocked()) {
-      logger.warn('TimerEngine', 'resume blocked — focus mode is active');
+    // Resuming an activity never changes the focus deadline or screen lock.
+    // Discipline still owns the pause until its away session finishes.
+    if (!allowDuringFocus && getRestBlockService().isDisciplineActive()) {
+      logger.warn('TimerEngine', 'resume blocked — discipline is active');
       return;
     }
+    configStore.setEmergencyRecoveryPaused(false);
     if (!this.state.isPaused) return;
     const now = Date.now();
     const pausedDurationMs = this.state.pausedAt ? now - this.state.pausedAt : 0;
@@ -1978,6 +2126,11 @@ export class TimerEngine extends EventEmitter {
       this.state.phaseEndsAt = now + this.state.phaseRemainingMs;
     }
 
+    // Reset the wall-clock anchor after any long pause (including overnight
+    // discipline). Otherwise a wake/restart can interpret the old end as overdue.
+    this.state.phaseEndsAt = now + this.state.phaseRemainingMs;
+    this.lastTickTime = now;
+
     // Extend postponedUntil by the paused duration so paused time doesn't
     // count against the pending break countdown
     if (this.state.isPostponed && this.state.postponedUntil && pausedDurationMs > 0) {
@@ -1989,6 +2142,7 @@ export class TimerEngine extends EventEmitter {
     }
 
     this.saveState();
+    this.saveStateImmediately();
   }
 
   /**
@@ -2007,7 +2161,6 @@ export class TimerEngine extends EventEmitter {
   postpone(minutes: number): boolean {
     if (this.blockIfFocusLocked('postpone')) return false;
     if (!this.currentSchedule) return false;
-    const semiStrictFocus = this.isSemiStrictFocusSession();
     
     // ARCHITECTURE HARDENING: Pre-transition validation
     const precondCheck = this.canPerformTransition('postpone');
@@ -2019,24 +2172,12 @@ export class TimerEngine extends EventEmitter {
     const breakType = phaseToBreakType(this.state.currentPhase);
     if (!breakType) return false; // Can only postpone breaks/transitions
     
-    const postponeOptions = semiStrictFocus
-      ? (this.currentSchedule.postponeOptionsMinutes ?? [])
-      : this.getPostponeOptionsForCurrentPhase();
-    if (semiStrictFocus) {
-      // Semi-Strict Focus may postpone only actual breaks, using the schedule's
-      // configured durations even when its normal postpone toggle is disabled.
-      if (breakType !== 'shortBreak' && breakType !== 'longBreak') return false;
-      if (!postponeOptions.includes(minutes)) return false;
-    } else {
-      // Check if postpone is allowed for this break type
-      const allowPostpone = this.isPostponeAllowedForBreakType(breakType);
-      if (!allowPostpone) return false;
-
-      // Check per-break-type limit
-      const maxPostpones = getMaxPostponesForBreakType(this.currentSchedule, breakType);
-      const currentCount = this.state.postponeCountsToday[breakType];
-      if (currentCount >= maxPostpones) return false;
-    }
+    const postponeOptions = this.getPostponeOptionsForCurrentPhase();
+    if (!Number.isFinite(minutes) || !postponeOptions.includes(minutes)) return false;
+    if (!this.isPostponeAllowedForBreakType(breakType)) return false;
+    const maxPostpones = getMaxPostponesForBreakType(this.currentSchedule, breakType);
+    const currentCount = this.state.postponeCountsToday[breakType];
+    if (currentCount >= maxPostpones) return false;
 
     // Store the pending break
     const postponedBreakPhase = this.state.currentPhase;
@@ -2184,9 +2325,11 @@ export class TimerEngine extends EventEmitter {
         // Transitions cannot be postponed - only breaks can
         return false;
       case 'shortBreak':
-        return schedule.shortBreak?.allowPostpone ?? schedule.allowPostpone ?? false;
+        return schedule.shortBreak?.allowPostpone ?? true;
       case 'longBreak':
-        return schedule.longBreak?.allowPostpone ?? schedule.allowPostpone ?? false;
+        return schedule.longBreak?.allowPostpone ?? true;
+      case 'megaBreak':
+        return schedule.megaBreak?.allowPostpone ?? false;
       default:
         return false;
     }
@@ -2207,6 +2350,9 @@ export class TimerEngine extends EventEmitter {
       return boundedDailyActionLimit(this.currentSchedule.longBreak.maxSkipsPerDay
         ?? this.currentSchedule.maxSkipsPerDay, 1);
     }
+    if (phase === 'mega-break') {
+      return boundedDailyActionLimit(this.currentSchedule.megaBreak?.maxSkipsPerDay, 1);
+    }
 
     return 0;
   }
@@ -2214,15 +2360,18 @@ export class TimerEngine extends EventEmitter {
   /**
    * Get current skip count for active break phase
    */
-  private getCurrentBreakSkipCount(): number {
+  private getCurrentBreakSkipCount(phase: PhaseType = this.state.currentPhase): number {
     if (!this.state.breakSkipCountsToday) return 0;
 
-    if (this.state.currentPhase === 'short-break') {
+    if (phase === 'short-break') {
       return this.state.breakSkipCountsToday.shortBreak;
     }
 
-    if (this.state.currentPhase === 'long-break') {
+    if (phase === 'long-break') {
       return this.state.breakSkipCountsToday.longBreak;
+    }
+    if (phase === 'mega-break') {
+      return this.state.breakSkipCountsToday.megaBreak ?? 0;
     }
 
     return 0;
@@ -2231,13 +2380,15 @@ export class TimerEngine extends EventEmitter {
   /**
    * Check whether current active break can be skipped based on configured limit
    */
-  private canSkipCurrentBreak(): boolean {
-    if (this.state.currentPhase !== 'short-break' && this.state.currentPhase !== 'long-break') {
+  private canSkipBreak(phase: PhaseType): boolean {
+    if (phase !== 'short-break' && phase !== 'long-break' && phase !== 'mega-break') {
       return true;
     }
-
-    const maxSkips = this.getMaxSkipsForBreakPhase(this.state.currentPhase);
-    const currentCount = this.getCurrentBreakSkipCount();
+    const config = phase === 'short-break' ? this.currentSchedule?.shortBreak
+      : phase === 'long-break' ? this.currentSchedule?.longBreak : this.currentSchedule?.megaBreak;
+    if (config?.allowSkip === false) return false;
+    const maxSkips = this.getMaxSkipsForBreakPhase(phase);
+    const currentCount = this.getCurrentBreakSkipCount(phase);
     return currentCount < maxSkips;
   }
 
@@ -2258,29 +2409,25 @@ export class TimerEngine extends EventEmitter {
    * 
    * INVARIANT: After skip, currentPhase MUST match flowSteps[currentFlowStepIndex] (in flow mode)
   */
-  skipPhase(): void {
-    if (this.blockIfFocusLocked('skipPhase')) return;
-    if (!this.currentSchedule) return;
-    const semiStrictFocus = this.isSemiStrictFocusSession();
-
-    // Semi-Strict Focus only permits skipping actual breaks. Work phases and
-    // transitions remain locked even though the schedule's no-skip setting is
-    // overridden for break actions.
-    if (semiStrictFocus
-      && this.state.currentPhase !== 'short-break'
-      && this.state.currentPhase !== 'long-break'
-      && !(this.state.isPostponed && this.state.postponedPhase)) {
-      return;
-    }
-
+  skipPhase(): boolean {
+    if (this.blockIfFocusLocked('skipPhase')) return false;
+    if (!this.currentSchedule) return false;
     // If waiting for user to start next activity, skip the queued phase
     // and advance to the one after it (treat it as if the queued phase completed)
-    if (this.state.isWaitingForNextActivity && this.state.waitingNextPhase) {
-      if (!semiStrictFocus && this.currentSchedule.noSkipEnabled) return;
+    if (!this.state.isPostponed && this.state.isWaitingForNextActivity && this.state.waitingNextPhase) {
+      if (!['short-break', 'long-break', 'mega-break'].includes(this.state.waitingNextPhase) && this.currentSchedule.noSkipEnabled) return false;
+      if (!this.canSkipBreak(this.state.waitingNextPhase)) return false;
+      if (['sit-to-stand-transition', 'stand-to-sit-transition'].includes(this.state.waitingNextPhase)
+        && this.getStrictModeForPhase(this.state.waitingNextPhase)) return false;
       logger.info('TimerEngine', 'skipPhase: skipping queued waiting phase', {
         waitingNextPhase: this.state.waitingNextPhase,
       });
       const skippedPhase = this.state.waitingNextPhase;
+      if (skippedPhase === 'short-break' || skippedPhase === 'long-break' || skippedPhase === 'mega-break') {
+        if (!this.state.breakSkipCountsToday) this.state.breakSkipCountsToday = { ...INITIAL_BREAK_SKIP_COUNTS };
+        const key = skippedPhase === 'short-break' ? 'shortBreak' : skippedPhase === 'long-break' ? 'longBreak' : 'megaBreak';
+        this.state.breakSkipCountsToday[key] = (this.state.breakSkipCountsToday[key] ?? 0) + 1;
+      }
       this.state.isWaitingForNextActivity = false;
       this.state.waitingNextPhase = null;
       // Temporarily set currentPhase to the skipped phase so advancePhase
@@ -2289,7 +2436,8 @@ export class TimerEngine extends EventEmitter {
       this.advancePhase();
       this.emitTick();
       this.saveState();
-      return;
+      logBreakSkipped(skippedPhase, this.currentSchedule.name);
+      return true;
     }
 
     // If a postponed break is pending, skip that pending break instead of
@@ -2297,6 +2445,11 @@ export class TimerEngine extends EventEmitter {
     // dashboard/overlay while user continues work or transitions.
     if (this.state.isPostponed && this.state.postponedPhase) {
       const pendingBreak = this.state.postponedPhase;
+      if (!this.canSkipBreak(pendingBreak)) return false;
+      if (!this.state.breakSkipCountsToday) this.state.breakSkipCountsToday = { ...INITIAL_BREAK_SKIP_COUNTS };
+      if (pendingBreak === 'short-break') this.state.breakSkipCountsToday.shortBreak++;
+      else if (pendingBreak === 'long-break') this.state.breakSkipCountsToday.longBreak++;
+      else if (pendingBreak === 'mega-break') this.state.breakSkipCountsToday.megaBreak = (this.state.breakSkipCountsToday.megaBreak ?? 0) + 1;
 
       this.state.isPostponed = false;
       this.state.postponedPhase = null;
@@ -2313,6 +2466,10 @@ export class TimerEngine extends EventEmitter {
         this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
       } else if (pendingBreak === 'long-break') {
         this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+      } else if (pendingBreak === 'mega-break') {
+        this.state.lastMegaBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+        this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+        this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
       }
 
       logSessionEvent({
@@ -2327,16 +2484,17 @@ export class TimerEngine extends EventEmitter {
 
       this.saveState();
       this.emitTick();
-      return;
+      logBreakSkipped(pendingBreak, this.currentSchedule.name);
+      return true;
     }
 
-    if (!semiStrictFocus && this.currentSchedule.noSkipEnabled) return;
+    if (!['short-break', 'long-break', 'mega-break'].includes(this.state.currentPhase) && this.currentSchedule.noSkipEnabled) return false;
     
     // ARCHITECTURE HARDENING: Pre-transition validation
     const precondCheck = this.canPerformTransition('skip');
     if (!precondCheck.allowed) {
       logger.debug('TimerEngine', 'Skip blocked by precondition', { reason: precondCheck.reason });
-      return;
+      return false;
     }
     
     const indexBefore = this.state.currentFlowStepIndex;
@@ -2350,19 +2508,19 @@ export class TimerEngine extends EventEmitter {
         phase: phaseBefore,
         scheduleId: this.currentSchedule?.id,
       });
-      return;
+      return false;
     }
 
     // Active break skip limit (short/long break only)
-    if (phaseBefore === 'short-break' || phaseBefore === 'long-break') {
-      if (!semiStrictFocus && !this.canSkipCurrentBreak()) {
+    if (phaseBefore === 'short-break' || phaseBefore === 'long-break' || phaseBefore === 'mega-break') {
+      if (!this.canSkipBreak(phaseBefore)) {
         logger.info('TimerEngine', 'Skip blocked: reached break skip limit', {
           phase: phaseBefore,
           currentCount: this.getCurrentBreakSkipCount(),
           maxAllowed: this.getMaxSkipsForBreakPhase(phaseBefore),
           scheduleId: this.currentSchedule?.id,
         });
-        return;
+        return false;
       }
 
       // Count this active break skip
@@ -2373,9 +2531,14 @@ export class TimerEngine extends EventEmitter {
         this.state.breakSkipCountsToday.shortBreak++;
         // Reset marker so checkBreakTriggers doesn't immediately re-trigger the same break
         this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
-      } else {
+      } else if (phaseBefore === 'long-break') {
         this.state.breakSkipCountsToday.longBreak++;
         // Long break skip resets both markers (same as break completion)
+        this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+        this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
+      } else {
+        this.state.breakSkipCountsToday.megaBreak = (this.state.breakSkipCountsToday.megaBreak ?? 0) + 1;
+        this.state.lastMegaBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
         this.state.lastLongBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
         this.state.lastShortBreakAtWorkTimeMs = this.state.cumulativeWorkTimeMs;
       }
@@ -2428,6 +2591,8 @@ export class TimerEngine extends EventEmitter {
     
     // Emit tick immediately after skip to update UI
     this.emitTick();
+    logBreakSkipped(phaseBefore, this.currentSchedule.name);
+    return true;
   }
 
   /**
@@ -2435,6 +2600,7 @@ export class TimerEngine extends EventEmitter {
    */
   completePhase(): void {
     if (this.blockIfFocusLocked('completePhase')) return;
+    if (this.getStrictModeForCurrentPhase()) return;
     this.advancePhase();
   }
 
@@ -2480,7 +2646,7 @@ export class TimerEngine extends EventEmitter {
     }
 
     // Block: strict-mode breaks (don't allow extending enforced breaks)
-    if ((phase === 'short-break' || phase === 'long-break') && this.getStrictModeForCurrentPhase()) {
+    if ((phase === 'short-break' || phase === 'long-break' || phase === 'mega-break') && this.getStrictModeForCurrentPhase()) {
       logger.info('TimerEngine', 'Restart blocked: strict-mode break', { phase });
       return false;
     }
@@ -2501,6 +2667,7 @@ export class TimerEngine extends EventEmitter {
 
     // Unpause if paused
     if (this.state.isPaused) {
+      configStore.setEmergencyRecoveryPaused(false);
       this.state.isPaused = false;
       this.state.pausedAt = null;
       this.state.pauseResumeAt = null;
@@ -2535,18 +2702,23 @@ export class TimerEngine extends EventEmitter {
    * - Postpone counts today (use resetTodayCounters for that)
    * - Schedule configuration
    */
-  resetSession(): void {
-    if (this.blockIfFocusLocked('resetSession')) return;
+  private hasProtectedBreak(): boolean {
+    return isBreakPhase(this.state.currentPhase) || !!(this.state.isPostponed && this.state.postponedPhase)
+      || !!(this.state.isWaitingForNextActivity && this.state.waitingNextPhase && isBreakPhase(this.state.waitingNextPhase));
+  }
+
+  resetSession(): boolean {
+    if (this.blockIfFocusLocked('resetSession') || this.hasProtectedBreak()) return false;
     if (!this.currentSchedule) {
       logger.warn('TimerEngine', 'Cannot reset session - no active schedule');
-      return;
+      return false;
     }
     
     // ARCHITECTURE HARDENING: Pre-transition validation
     const precondCheck = this.canPerformTransition('reset');
     if (!precondCheck.allowed) {
       logger.warn('TimerEngine', 'Reset blocked by precondition', { reason: precondCheck.reason });
-      return;
+      return false;
     }
     
     logTransition(TransitionType.RESET_REQUESTED, {
@@ -2597,6 +2769,7 @@ export class TimerEngine extends EventEmitter {
     // Reset break tracking - all breaks start fresh
     this.state.lastShortBreakAtWorkTimeMs = 0;
     this.state.lastLongBreakAtWorkTimeMs = 0;
+    this.state.lastMegaBreakAtWorkTimeMs = 0;
     
     // Clear interrupted phase and flow index
     this.state.interruptedPhase = null;
@@ -2617,6 +2790,7 @@ export class TimerEngine extends EventEmitter {
     this.state.waitingNextPhase = null;
 
     // Clear paused state (Invariant 4)
+    configStore.setEmergencyRecoveryPaused(false);
     this.state.isPaused = false;
     this.state.pausedAt = null;
     this.state.pauseResumeAt = null;
@@ -2653,6 +2827,7 @@ export class TimerEngine extends EventEmitter {
       postponeUntil: null,
       scheduleId: this.currentSchedule?.id,
     });
+    return true;
   }
 
   /**
@@ -2671,11 +2846,11 @@ export class TimerEngine extends EventEmitter {
    * - Paused state (unpauses if paused)
    * - Postponed break state (clears pending postpones since flow changed)
    */
-  applyFlowOrder(): void {
-    if (this.blockIfFocusLocked('applyFlowOrder')) return;
+  applyFlowOrder(): boolean {
+    if (this.blockIfFocusLocked('applyFlowOrder') || this.hasProtectedBreak()) return false;
     if (!this.currentSchedule || !isFlowBasedSchedule(this.currentSchedule)) {
       logger.warn('TimerEngine', 'Cannot apply flow order - no flow-based schedule active');
-      return;
+      return false;
     }
 
     // Reload schedule from config to get the shuffled/reversed flow
@@ -2724,6 +2899,7 @@ export class TimerEngine extends EventEmitter {
 
     // Unpause if paused
     if (this.state.isPaused) {
+      configStore.setEmergencyRecoveryPaused(false);
       this.state.isPaused = false;
       this.state.pausedAt = null;
       this.state.pauseResumeAt = null;
@@ -2763,6 +2939,7 @@ export class TimerEngine extends EventEmitter {
       cumulativeWorkMs: this.state.cumulativeWorkTimeMs,
       scheduleId: this.currentSchedule?.id,
     });
+    return true;
   }
 
   /**
@@ -2788,6 +2965,7 @@ export class TimerEngine extends EventEmitter {
     // Reset break tracking markers to 0 (since cumulative work time is now 0)
     this.state.lastShortBreakAtWorkTimeMs = 0;
     this.state.lastLongBreakAtWorkTimeMs = 0;
+    this.state.lastMegaBreakAtWorkTimeMs = 0;
     
     // Reset postpone counts
     this.state.postponeCountsToday = { ...INITIAL_POSTPONE_COUNTS };
@@ -2798,6 +2976,7 @@ export class TimerEngine extends EventEmitter {
     // Reset break counts
     this.state.shortBreakCountToday = 0;
     this.state.longBreakCountToday = 0;
+    this.state.megaBreakCountToday = 0;
     this.state.breakSkipCountsToday = { ...INITIAL_BREAK_SKIP_COUNTS };
     this.state.breakCountResetDate = today;
     
@@ -3043,10 +3222,16 @@ export class TimerEngine extends EventEmitter {
     const longBreakEveryMinutes = schedule?.longBreak?.everyMinutes ?? schedule?.longBreakEveryMinutes ?? 150;
     const longBreakDurationMinutes = schedule?.longBreak?.durationMinutes ?? schedule?.longBreakDurationMinutes ?? 15;
     const longBreakThresholdMs = minutesToMs(longBreakEveryMinutes);
+    const megaBreakEnabled = schedule?.megaBreak?.enabled ?? false;
+    const megaBreakName = schedule?.megaBreak?.name?.trim() || 'Mega Break';
+    const megaBreakEveryMinutes = schedule?.megaBreak?.everyMinutes ?? 240;
+    const megaBreakDurationMinutes = schedule?.megaBreak?.durationMinutes ?? 30;
+    const megaBreakThresholdMs = minutesToMs(megaBreakEveryMinutes);
     
     // Calculate time since last breaks
     const workTimeSinceShortBreakMs = workTimeMs - this.state.lastShortBreakAtWorkTimeMs;
     const workTimeSinceLongBreakMs = workTimeMs - this.state.lastLongBreakAtWorkTimeMs;
+    const workTimeSinceMegaBreakMs = workTimeMs - (this.state.lastMegaBreakAtWorkTimeMs ?? 0);
     
     // Calculate time until next breaks
     const msUntilNextShortBreak = shortBreakEnabled 
@@ -3054,6 +3239,9 @@ export class TimerEngine extends EventEmitter {
       : Infinity;
     const msUntilNextLongBreak = longBreakEnabled
       ? Math.max(0, longBreakThresholdMs - workTimeSinceLongBreakMs)
+      : Infinity;
+    const msUntilNextMegaBreak = megaBreakEnabled
+      ? Math.max(0, megaBreakThresholdMs - workTimeSinceMegaBreakMs)
       : Infinity;
     
     // Calculate progress (0-1)
@@ -3063,26 +3251,18 @@ export class TimerEngine extends EventEmitter {
     const longBreakProgress = longBreakEnabled && longBreakThresholdMs > 0
       ? Math.min(1, workTimeSinceLongBreakMs / longBreakThresholdMs)
       : 0;
+    const megaBreakProgress = megaBreakEnabled && megaBreakThresholdMs > 0
+      ? Math.min(1, workTimeSinceMegaBreakMs / megaBreakThresholdMs)
+      : 0;
     
     // Determine which break comes next
-    let nextBreakType: 'short-break' | 'long-break' | null = null;
-    let nextBreakInMs = Infinity;
-    
-    if (shortBreakEnabled && longBreakEnabled) {
-      if (msUntilNextShortBreak <= msUntilNextLongBreak) {
-        nextBreakType = 'short-break';
-        nextBreakInMs = msUntilNextShortBreak;
-      } else {
-        nextBreakType = 'long-break';
-        nextBreakInMs = msUntilNextLongBreak;
-      }
-    } else if (shortBreakEnabled) {
-      nextBreakType = 'short-break';
-      nextBreakInMs = msUntilNextShortBreak;
-    } else if (longBreakEnabled) {
-      nextBreakType = 'long-break';
-      nextBreakInMs = msUntilNextLongBreak;
-    }
+    const upcoming = [
+      { type: 'mega-break' as const, remaining: msUntilNextMegaBreak },
+      { type: 'long-break' as const, remaining: msUntilNextLongBreak },
+      { type: 'short-break' as const, remaining: msUntilNextShortBreak },
+    ].sort((a, b) => a.remaining - b.remaining);
+    const nextBreakType = Number.isFinite(upcoming[0].remaining) ? upcoming[0].type : null;
+    const nextBreakInMs = upcoming[0].remaining;
     
     // Convert Infinity to 0 for disabled breaks
     return {
@@ -3099,12 +3279,20 @@ export class TimerEngine extends EventEmitter {
       workTimeSinceLongBreakMs,
       msUntilNextLongBreak: msUntilNextLongBreak === Infinity ? 0 : msUntilNextLongBreak,
       longBreakProgress,
+      megaBreakEnabled,
+      megaBreakName,
+      megaBreakEveryMinutes,
+      megaBreakDurationMinutes,
+      workTimeSinceMegaBreakMs,
+      msUntilNextMegaBreak: msUntilNextMegaBreak === Infinity ? 0 : msUntilNextMegaBreak,
+      megaBreakProgress,
       
       nextBreakType,
       nextBreakInMs: nextBreakInMs === Infinity ? 0 : nextBreakInMs,
       
       shortBreakCountToday: this.state.shortBreakCountToday ?? 0,
       longBreakCountToday: this.state.longBreakCountToday ?? 0,
+      megaBreakCountToday: this.state.megaBreakCountToday ?? 0,
     };
   }
 
@@ -3120,7 +3308,6 @@ export class TimerEngine extends EventEmitter {
     const focusSessionMode = activeFocusSession?.mode
       ?? officeFocusLock.focusSessionMode
       ?? null;
-    const semiStrictFocus = focusSessionMode === 'semi-strict';
     const focusSessionRemainingMs = focusSessionService.getTimeUntilEndMs()
       ?? (officeFocusLock.isActive
         ? officeFocusLock.remainingMs
@@ -3129,8 +3316,9 @@ export class TimerEngine extends EventEmitter {
           : null));
     const breakType = phaseToBreakType(this.state.currentPhase);
     
-    // Calculate total postpone count across all break types
-    const totalPostponeCount = Object.values(this.state.postponeCountsToday).reduce((a, b) => a + b, 0);
+    // Transition deferrals have their own counter; show only break postponements here.
+    const totalPostponeCount = (this.state.postponeCountsToday.shortBreak ?? 0)
+      + (this.state.postponeCountsToday.longBreak ?? 0) + (this.state.postponeCountsToday.megaBreak ?? 0);
     
     // Get max postpones for current break type (or legacy global value)
     const maxPostpones = breakType 
@@ -3138,26 +3326,33 @@ export class TimerEngine extends EventEmitter {
       : boundedDailyActionLimit(schedule?.maxPostponesPerDay);
     
     // Get postpone options for current break type
-    const postponeOptions = focusSessionMode === 'semi-strict'
-      ? normalizePostponeDurationOptions(schedule?.postponeOptionsMinutes)
-      : this.getPostponeOptionsForCurrentPhase();
+    const postponeOptions = this.getPostponeOptionsForCurrentPhase();
     
     // Get strict mode for current phase
     const isStrictMode = this.getStrictModeForCurrentPhase();
     
     // Get no skip setting from schedule
-    const noSkipEnabled = semiStrictFocus ? false : (schedule?.noSkipEnabled ?? false);
+    const skipPhase = this.state.isWaitingForNextActivity && this.state.waitingNextPhase
+      ? this.state.waitingNextPhase : this.state.currentPhase;
+    const noSkipEnabled = this.state.isPostponed || ['short-break', 'long-break', 'mega-break'].includes(skipPhase)
+      ? false : (schedule?.noSkipEnabled ?? false);
 
     // Active break skip limit info (only applies to short/long break phases)
-    const isActiveBreakPhase = this.state.currentPhase === 'short-break' || this.state.currentPhase === 'long-break';
+    const isActiveBreakPhase = this.state.currentPhase === 'short-break' || this.state.currentPhase === 'long-break' || this.state.currentPhase === 'mega-break';
     const breakSkipCountToday = isActiveBreakPhase ? this.getCurrentBreakSkipCount() : 0;
     const maxBreakSkipsPerDay = isActiveBreakPhase ? this.getMaxSkipsForBreakPhase(this.state.currentPhase) : 0;
-    const canSkipCurrentBreak = isActiveBreakPhase
-      ? (semiStrictFocus ? true : this.canSkipCurrentBreak())
-      : true;
-    const canPostpone = semiStrictFocus
-      ? (isActiveBreakPhase && postponeOptions.length > 0)
-      : this.canPostpone();
+    const canSkipCurrentBreak = this.canSkipBreak(
+      this.state.isWaitingForNextActivity && this.state.waitingNextPhase
+        ? this.state.waitingNextPhase : this.state.currentPhase,
+    );
+    const canSkipPendingBreak = !!this.state.postponedPhase && !noSkipEnabled && this.canSkipBreak(this.state.postponedPhase);
+    const canSkipPhase = this.state.isPostponed ? canSkipPendingBreak
+      : this.state.isWaitingForNextActivity && this.state.waitingNextPhase
+        ? !noSkipEnabled && canSkipCurrentBreak && (!['sit-to-stand-transition', 'stand-to-sit-transition'].includes(skipPhase) || !this.getStrictModeForPhase(skipPhase))
+        : !this.state.isPaused && this.state.currentPhase !== 'idle' && !noSkipEnabled && canSkipCurrentBreak
+          && (!['sit-to-stand-transition', 'stand-to-sit-transition'].includes(skipPhase) || !this.getStrictModeForPhase(skipPhase));
+    const canResetSession = !this.hasProtectedBreak();
+    const canPostpone = this.canPostpone();
     
     // Calculate break progress
     const breakProgress = this.calculateBreakProgress();
@@ -3181,7 +3376,7 @@ export class TimerEngine extends EventEmitter {
       // Check for desync: currentPhase should match the flow step at currentIndex
       // Exception: during breaks (long-break is not in flow, short-break might be)
       // Exception: when waiting for next activity (currentPhase is the completed phase, intentionally stale)
-      const isInBreak = currentPhase === 'long-break';
+      const isInBreak = currentPhase === 'long-break' || currentPhase === 'mega-break';
       if (!isInBreak && !this.state.isWaitingForNextActivity && expectedCurrentPhase !== currentPhase) {
         logger.warn('TimerEngine', 'FLOW STATE DESYNC DETECTED in emitTick', {
           currentPhase,
@@ -3259,10 +3454,10 @@ export class TimerEngine extends EventEmitter {
     // return the wrong step's duration when two steps share a type (e.g., two 'sit' steps).
     if (schedule && isFlowBasedSchedule(schedule) && schedule.flowSteps) {
       const fs = schedule.flowSteps;
-      if (nextIndex !== undefined && nextPhase !== 'long-break' && fs[nextIndex]) {
+      if (nextIndex !== undefined && nextPhase !== 'long-break' && nextPhase !== 'mega-break' && fs[nextIndex]) {
         nextPhaseDurationMs = getFlowStepDurationMs(fs[nextIndex]);
       }
-      if (thenIndex !== undefined && thenPhase !== 'long-break' && fs[thenIndex]) {
+      if (thenIndex !== undefined && thenPhase !== 'long-break' && thenPhase !== 'mega-break' && fs[thenIndex]) {
         thenPhaseDurationMs = getFlowStepDurationMs(fs[thenIndex]);
       }
     }
@@ -3278,6 +3473,7 @@ export class TimerEngine extends EventEmitter {
       phaseRemainingMs: this.state.phaseRemainingMs,
       phaseTotalMs: this.state.phaseTotalMs,
       phaseOriginalDurationMs: this.state.phaseOriginalDurationMs ?? this.state.phaseTotalMs,
+      isContinuingAfterTransition: !!deferred && this.state.currentPhase === deferred.sourcePhase,
       nextPhase,
       nextPhaseDurationMs,
       thenPhase,
@@ -3293,6 +3489,12 @@ export class TimerEngine extends EventEmitter {
         : 0,
       isFlowStale: this.isFlowSessionStale(),
       postponeCountToday: totalPostponeCount,
+      breakPostponeCountsToday: {
+        shortBreak: this.state.postponeCountsToday.shortBreak ?? 0,
+        longBreak: this.state.postponeCountsToday.longBreak ?? 0,
+        megaBreak: this.state.postponeCountsToday.megaBreak ?? 0,
+      },
+      currentBreakPostponeCountToday: breakType ? (this.state.postponeCountsToday[breakType] ?? 0) : 0,
       maxPostponesPerDay: maxPostpones,
       canPostpone,
       postponeOptions,
@@ -3301,8 +3503,13 @@ export class TimerEngine extends EventEmitter {
       breakSkipCountToday,
       maxBreakSkipsPerDay,
       canSkipCurrentBreak,
+      canSkipPendingBreak,
+      canSkipPhase,
+      canResetSession,
       transitionExtensionsToday: this.state.transitionExtensionsToday ?? 0,
       maxTransitionExtensionsPerDay: boundedDailyActionLimit(schedule?.maxTransitionExtensionsPerDay, 3, MAX_TRANSITION_EXTENSIONS_PER_DAY),
+      transitionExtensionEnabled: this.transitionExtensionEnabled(),
+      transitionExtensionOptionsMinutes: normalizeTransitionExtensionOptions(schedule?.transitionExtensionOptionsMinutes),
       officeFocusLock: officeFocusLockService.getState(),
       focusSessionActive: this.state.isFocusSessionActive || !!activeFocusSession || !!officeFocusLock.focusSessionMode,
       focusSessionName: activeFocusSession?.name
@@ -3391,6 +3598,7 @@ export class TimerEngine extends EventEmitter {
         shortBreakDurationMinutes,
         longBreakDurationMinutes: schedule.longBreak?.durationMinutes 
           ?? schedule.longBreakDurationMinutes ?? 15,
+        megaBreakDurationMinutes: schedule.megaBreak?.durationMinutes ?? 30,
       };
     }
     
@@ -3406,6 +3614,7 @@ export class TimerEngine extends EventEmitter {
         ?? schedule?.shortBreakDurationMinutes ?? 5,
       longBreakDurationMinutes: schedule?.longBreak?.durationMinutes 
         ?? schedule?.longBreakDurationMinutes ?? 15,
+      megaBreakDurationMinutes: schedule?.megaBreak?.durationMinutes ?? 30,
     };
   }
   
@@ -3425,13 +3634,15 @@ export class TimerEngine extends EventEmitter {
     
     switch (breakType) {
       case 'sitToStandTransition':
-        return normalizePostponeDurationOptions(schedule.transitions?.sitToStand?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
+        return withTwoMinutePostpone(schedule.transitions?.sitToStand?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
       case 'standToSitTransition':
-        return normalizePostponeDurationOptions(schedule.transitions?.standToSit?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
+        return withTwoMinutePostpone(schedule.transitions?.standToSit?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
       case 'shortBreak':
-        return normalizePostponeDurationOptions(schedule.shortBreak?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
+        return withTwoMinutePostpone(schedule.shortBreak?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
       case 'longBreak':
-        return normalizePostponeDurationOptions(schedule.longBreak?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
+        return withTwoMinutePostpone(schedule.longBreak?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
+      case 'megaBreak':
+        return withTwoMinutePostpone(schedule.megaBreak?.postponeOptionsMinutes ?? schedule.postponeOptionsMinutes);
       default:
         return normalizePostponeDurationOptions(schedule.postponeOptionsMinutes);
     }
@@ -3440,12 +3651,12 @@ export class TimerEngine extends EventEmitter {
   /**
    * Get strict mode for current phase
    */
-  private getStrictModeForCurrentPhase(): boolean {
+  private getStrictModeForPhase(phase: PhaseType): boolean {
     if (!this.currentSchedule) return false;
     const schedule = this.currentSchedule;
     
     // Custom phases: use FlowStep's strictMode flag
-    if (this.state.currentPhase === 'custom' && isFlowBasedSchedule(schedule) && schedule.flowSteps) {
+    if (phase === 'custom' && isFlowBasedSchedule(schedule) && schedule.flowSteps) {
       const currentIndex = this.state.currentFlowStepIndex ?? 0;
       const step = schedule.flowSteps[currentIndex];
       if (step && step.type === 'custom') {
@@ -3453,7 +3664,7 @@ export class TimerEngine extends EventEmitter {
       }
     }
     
-    const breakType = phaseToBreakType(this.state.currentPhase);
+    const breakType = phaseToBreakType(phase);
     
     // Work phases use global setting
     if (!breakType) return schedule.strictModeEnabled ?? false;
@@ -3467,9 +3678,15 @@ export class TimerEngine extends EventEmitter {
         return schedule.shortBreak?.strictModeEnabled ?? schedule.strictModeEnabled ?? false;
       case 'longBreak':
         return schedule.longBreak?.strictModeEnabled ?? schedule.strictModeEnabled ?? false;
+      case 'megaBreak':
+        return schedule.megaBreak?.strictModeEnabled ?? schedule.strictModeEnabled ?? false;
       default:
         return schedule.strictModeEnabled ?? false;
     }
+  }
+
+  private getStrictModeForCurrentPhase(): boolean {
+    return this.getStrictModeForPhase(this.state.currentPhase);
   }
 
   /**

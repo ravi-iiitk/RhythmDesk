@@ -123,7 +123,7 @@ export function shouldCloseOverlayOnPhaseChange(
   if (newPhase === 'idle') return true;
   
   // Close when leaving break phases to work phases
-  const wasBreak = prevPhase === 'short-break' || prevPhase === 'long-break';
+  const wasBreak = prevPhase === 'short-break' || prevPhase === 'long-break' || prevPhase === 'mega-break';
   const isWork = newPhase === 'sit' || newPhase === 'stand';
   if (wasBreak && isWork) return true;
   

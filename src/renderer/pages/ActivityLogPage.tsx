@@ -22,8 +22,13 @@ const EVENT_CONFIG: Record<ActivityLogEventType, { icon: string; color: string; 
   flow_shuffled: { icon: '🔀', color: '#a855f7', bgColor: 'rgba(168, 85, 247, 0.1)' },
   flow_reversed: { icon: '🔃', color: '#a855f7', bgColor: 'rgba(168, 85, 247, 0.1)' },
   flow_order_applied: { icon: '📋', color: '#14b8a6', bgColor: 'rgba(20, 184, 166, 0.1)' },
+  action_undone: { icon: '↶', color: '#38bdf8', bgColor: 'rgba(56, 189, 248, 0.1)' },
   focus_lock_started: { icon: '🔒', color: '#dc2626', bgColor: 'rgba(220, 38, 38, 0.1)' },
   focus_lock_ended: { icon: '🔓', color: '#16a34a', bgColor: 'rgba(22, 163, 74, 0.1)' },
+  discipline_started: { icon: '🌙', color: '#a78bfa', bgColor: 'rgba(167, 139, 250, 0.1)' },
+  discipline_ended: { icon: '☀️', color: '#059669', bgColor: 'rgba(5, 150, 105, 0.1)' },
+  interruption_started: { icon: '⏱️', color: '#f59e0b', bgColor: 'rgba(245, 158, 11, 0.1)' },
+  interruption_ended: { icon: '↩️', color: '#059669', bgColor: 'rgba(5, 150, 105, 0.1)' },
   rest_block_started: { icon: '🧘', color: '#7c3aed', bgColor: 'rgba(124, 58, 237, 0.1)' },
   rest_block_ended: { icon: '🌟', color: '#059669', bgColor: 'rgba(5, 150, 105, 0.1)' },
 };
@@ -34,7 +39,7 @@ const FILTER_GROUPS: Record<FilterType, ActivityLogEventType[] | null> = {
   all: null,
   phases: ['phase_started', 'phase_completed', 'schedule_started', 'schedule_stopped'],
   breaks: ['break_started', 'break_completed', 'break_skipped', 'break_postponed'],
-  actions: ['session_reset', 'session_paused', 'session_resumed', 'flow_shuffled', 'flow_reversed', 'flow_order_applied', 'focus_lock_started', 'focus_lock_ended', 'rest_block_started', 'rest_block_ended'],
+  actions: ['session_reset', 'session_paused', 'session_resumed', 'flow_shuffled', 'flow_reversed', 'flow_order_applied', 'action_undone', 'focus_lock_started', 'focus_lock_ended', 'rest_block_started', 'rest_block_ended', 'discipline_started', 'discipline_ended', 'interruption_started', 'interruption_ended'],
 };
 
 function formatTime(timestamp: number): string {

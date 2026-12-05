@@ -11,19 +11,83 @@ import { EventEmitter } from 'events';
 import { 
   RestBlockState, 
   RestBlockPreset,
+  DisciplineSession,
   INITIAL_REST_BLOCK_STATE,
 } from '../shared/types';
 import { minutesToMs } from '../shared/timeUtils';
 import logger from './logger';
-import configService from './configService';
+import configService, { configStore } from './configService';
+import { findDisciplineOccurrence, getDisciplineOccurrence } from '../shared/discipline';
 
-class RestBlockService extends EventEmitter {
+export class RestBlockService extends EventEmitter {
+  private disciplineRestored = false;
   private state: RestBlockState;
   private tickInterval: NodeJS.Timeout | null = null;
 
   constructor() {
     super();
     this.state = { ...INITIAL_REST_BLOCK_STATE };
+  }
+
+  isDisciplineActive(): boolean {
+    return this.state.isActive && this.state.kind === 'discipline';
+  }
+
+  isStrictDisciplineActive(): boolean {
+    return this.isDisciplineActive() && this.state.isStrictMode;
+  }
+
+  // Called before schedule resolution, and on wake. Persist only transitions,
+  // never each one-second countdown update.
+  checkDiscipline(now: number = Date.now()): void {
+    if (!this.disciplineRestored) {
+      this.disciplineRestored = true;
+      const runtime = configStore.getDisciplineRuntime();
+      const saved = runtime.active;
+      const dismissed = saved?.occurrenceKey && runtime.dismissed[saved.occurrenceKey] > now;
+      if (saved?.endsAt && saved.endsAt > now && !dismissed) {
+        this.state = { ...saved, remainingMs: Math.min(saved.durationMs, saved.endsAt - now) };
+        this.startTicking();
+        this.emit('started', this.getState());
+        this.emit('changed', this.getState());
+      } else if (saved) {
+        this.emit('disciplineRecoveredExpired', saved);
+        configStore.saveDisciplineRuntime({ ...configStore.getDisciplineRuntime(), active: null });
+      }
+    }
+    if (this.isDisciplineActive()) {
+      this.state.remainingMs = Math.min(this.state.durationMs, Math.max(0, this.state.endsAt! - now));
+      if (this.state.remainingMs > 0) return;
+      this.forceStop('expired');
+    }
+    const runtime = configStore.getDisciplineRuntime();
+    const occurrence = findDisciplineOccurrence(configStore.getDisciplineSessions(), now, runtime.dismissed);
+    if (!occurrence) return;
+    // Discipline has priority over manual rest and all work schedules.
+    if (this.state.isActive) this.forceStop('superseded');
+    const { session, key, startsAt, endsAt } = occurrence;
+    this.state = {
+      kind: 'discipline', isActive: true, presetId: session.id,
+      occurrenceKey: key, name: session.name, startedAt: startsAt,
+      endsAt, durationMs: endsAt - startsAt, remainingMs: endsAt - now,
+      isStrictMode: session.mode === 'strict',
+    };
+    this.persistDiscipline();
+    this.startTicking();
+    this.emit('started', this.getState());
+    this.emit('changed', this.getState());
+  }
+
+  setDisciplineResumeTimer(resume: boolean): void {
+    if (!this.isDisciplineActive()) return;
+    this.state.resumeTimerOnEnd = resume;
+    this.persistDiscipline();
+  }
+
+  private persistDiscipline(): void {
+    const runtime = configStore.getDisciplineRuntime();
+    const dismissed = Object.fromEntries(Object.entries(runtime.dismissed).filter(([, end]) => end > Date.now()));
+    configStore.saveDisciplineRuntime({ active: this.getState(), dismissed });
   }
 
   /**
@@ -40,6 +104,7 @@ class RestBlockService extends EventEmitter {
     }
 
     const durationMs = minutesToMs(durationMinutes);
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return false;
     
     logger.info('RestBlockService', 'Starting rest block', {
       name,
@@ -82,21 +147,102 @@ class RestBlockService extends EventEmitter {
    * Stop rest block manually (only if not in strict mode)
    */
   stop(): boolean {
-    if (this.state.isStrictMode && this.state.remainingMs > 0) {
+    return this.stopManually(false);
+  }
+
+  // Only the existing OS emergency-recovery shortcut uses this escape hatch.
+  // It must remain available if an overlay or compositor becomes unresponsive.
+  stopForEmergency(): boolean {
+    return this.stopManually(true);
+  }
+
+  /** Skip overlapping occurrences that would immediately re-lock recovery. */
+  dismissCurrentOccurrences(now: number = Date.now()): void {
+    const runtime = configStore.getDisciplineRuntime();
+    for (const session of configStore.getDisciplineSessions()) {
+      const occurrence = getDisciplineOccurrence(session, now);
+      if (occurrence) {
+        const expiry = new Date(occurrence.endsAt);
+        expiry.setHours(24, 0, 0, 0);
+        runtime.dismissed[occurrence.key] = expiry.getTime();
+      }
+    }
+    configStore.saveDisciplineRuntime(runtime);
+  }
+
+  /** Editing a just-dismissed ritual must not create a new immediate lock. */
+  preserveDismissalAfterEdit(session: DisciplineSession, now: number = Date.now()): void {
+    const runtime = configStore.getDisciplineRuntime();
+    const wasDismissed = Object.entries(runtime.dismissed).some(([key, end]) => key.startsWith(`${session.id}:`) && end > now);
+    const occurrence = wasDismissed ? getDisciplineOccurrence(session, now) : null;
+    if (!occurrence) return;
+    const expiry = new Date(occurrence.endsAt);
+    expiry.setHours(24, 0, 0, 0);
+    runtime.dismissed[occurrence.key] = Math.max(runtime.dismissed[occurrence.key] ?? 0, expiry.getTime());
+    configStore.saveDisciplineRuntime(runtime);
+  }
+
+  /** Return only dismissed occurrences whose scheduled window is still open. */
+  getDismissedOccurrences(now: number = Date.now()): { sessionId: string; endsAt: number }[] {
+    const { dismissed } = configStore.getDisciplineRuntime();
+    return configStore.getDisciplineSessions().flatMap(session => {
+      const occurrence = getDisciplineOccurrence(session, now);
+      return occurrence && dismissed[occurrence.key] > now
+        ? [{ sessionId: session.id, endsAt: occurrence.endsAt }] : [];
+    });
+  }
+
+  /** Explicit user action: re-arm this occurrence without changing future ones. */
+  startDismissedOccurrence(sessionId: string, now: number = Date.now()): void {
+    if (this.isDisciplineActive()) throw new Error('Another Discipline session is already active.');
+    const sessions = configStore.getDisciplineSessions();
+    const session = sessions.find(item => item.id === sessionId);
+    const occurrence = session && getDisciplineOccurrence(session, now);
+    const runtime = configStore.getDisciplineRuntime();
+    if (!occurrence || !(runtime.dismissed[occurrence.key] > now)) {
+      throw new Error('This dismissed occurrence is no longer within its scheduled time.');
+    }
+    const dismissed = { ...runtime.dismissed };
+    delete dismissed[occurrence.key];
+    if (findDisciplineOccurrence(sessions, now, dismissed)?.session.id !== sessionId) {
+      throw new Error('Another Discipline session has priority right now.');
+    }
+    configStore.saveDisciplineRuntime({ ...runtime, dismissed });
+    this.checkDiscipline(now);
+  }
+
+  private stopManually(emergency: boolean): boolean {
+    if (!this.state.isActive) return false;
+    if (!emergency && this.state.isStrictMode && this.state.remainingMs > 0) {
       return false; // Cannot stop in strict mode
     }
-    this.forceStop();
+    if (this.isDisciplineActive() && this.state.occurrenceKey) {
+      const runtime = configStore.getDisciplineRuntime();
+      runtime.dismissed[this.state.occurrenceKey] = Math.max(runtime.dismissed[this.state.occurrenceKey] ?? 0, this.state.endsAt!);
+      configStore.saveDisciplineRuntime(runtime);
+    }
+    this.forceStop(emergency ? 'emergency' : 'manual');
     return true;
   }
 
   /**
    * Force stop (used when timer expires)
    */
-  private forceStop(): void {
+  private forceStop(reason: string = 'manual'): void {
+    const endedState = this.getState();
+    const wasDiscipline = this.isDisciplineActive();
     logger.info('RestBlockService', 'Force stopping rest block');
     this.stopTicking();
     this.state = { ...INITIAL_REST_BLOCK_STATE };
-    this.emit('stopped');
+    this.emit('stopped', endedState, reason);
+    // Acknowledge completion only after the listener has durably resumed the
+    // timer. A crash before this write can safely replay recovery on restart.
+    if (wasDiscipline) {
+      const runtime = configStore.getDisciplineRuntime();
+      if (runtime.active?.occurrenceKey === endedState.occurrenceKey) {
+        configStore.saveDisciplineRuntime({ ...runtime, active: null });
+      }
+    }
     this.emit('changed', this.state);
   }
 
@@ -156,8 +302,12 @@ class RestBlockService extends EventEmitter {
       return;
     }
 
-    const elapsed = Date.now() - this.state.startedAt;
-    const remaining = Math.max(0, this.state.durationMs - elapsed);
+    if (this.isDisciplineActive()) {
+      this.checkDiscipline();
+      if (!this.isDisciplineActive()) return;
+    }
+    const elapsed = Date.now() - this.state.startedAt!;
+    const remaining = Math.min(this.state.durationMs, Math.max(0, this.state.durationMs - elapsed));
     const prevRemaining = this.state.remainingMs;
 
     this.state.remainingMs = remaining;
@@ -179,7 +329,7 @@ class RestBlockService extends EventEmitter {
     if (remaining <= 0) {
       // Rest block duration expired
       logger.info('RestBlockService', 'Rest block expired', { name: this.state.name });
-      this.forceStop();
+      this.forceStop('expired');
       this.emit('expired');
     }
   }

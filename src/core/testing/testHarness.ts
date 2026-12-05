@@ -28,6 +28,7 @@ import {
   MAX_TRANSITION_EXTENSIONS_PER_DAY,
   normalizePostponeDurationOptions,
   TRANSITION_ACTIVITY_EXTENSION_OPTIONS,
+  DEFAULT_MEGA_BREAK_CONFIG,
 } from '../../shared/types';
 import { isFlowBasedSchedule, getFlowStepDurationMs } from '../flowUtils';
 import { 
@@ -39,7 +40,9 @@ import {
 import { isBreakPhase as isBreakConflictPhase, resolveBreakConflict } from '../breakConflict';
 import { validateSessionState, normalizeSessionState } from '../sessionValidator';
 import { checkRuntimeInvariants, TransitionContext } from '../runtimeInvariants';
-import { getOverlayPolicy } from '../overlayPolicy';
+import { getOverlayPolicy, getMaxPostponesForBreakType, getPostponeOptionsForBreakType, phaseToBreakType } from '../overlayPolicy';
+import { getPhaseDisplayLabel } from '../displayLabels';
+import { validateSchedule } from '../validation';
 import { isWithinBreakGap } from '../breakSpacing';
 import { getIdlePollAction, parseGnomeScreenLocked, parseMutterIdleTimeMs } from '../mutterIdle';
 
@@ -104,8 +107,10 @@ function createMockSessionState(schedule: Schedule): SessionState {
     cumulativeWorkTimeMs: 0,
     lastShortBreakAtWorkTimeMs: 0,
     lastLongBreakAtWorkTimeMs: 0,
+    lastMegaBreakAtWorkTimeMs: 0,
     shortBreakCountToday: 0,
     longBreakCountToday: 0,
+    megaBreakCountToday: 0,
     breakCountResetDate: today,
     interruptedPhase: null,
     interruptedPhaseRemainingMs: 0,
@@ -118,6 +123,7 @@ function createMockSessionState(schedule: Schedule): SessionState {
       standToSitTransition: 0,
       shortBreak: 0,
       longBreak: 0,
+      megaBreak: 0,
     },
     postponeResetDate: today,
     isWaitingForNextActivity: false,
@@ -562,10 +568,11 @@ export class TestHarness {
       standToSitTransition: 0,
       shortBreak: 0,
       longBreak: 0,
+      megaBreak: 0,
     };
     this.state.shortBreakCountToday = 0;
     this.state.longBreakCountToday = 0;
-    this.state.breakSkipCountsToday = { shortBreak: 0, longBreak: 0 };
+    this.state.breakSkipCountsToday = { shortBreak: 0, longBreak: 0, megaBreak: 0 };
 
     const after = this.captureState();
     this.steps.push({
@@ -693,7 +700,7 @@ export class TestHarness {
     }
 
     if (!this.state.breakSkipCountsToday) {
-      this.state.breakSkipCountsToday = { shortBreak: 0, longBreak: 0 };
+      this.state.breakSkipCountsToday = { shortBreak: 0, longBreak: 0, megaBreak: 0 };
     }
 
     const isShort = this.state.currentPhase === 'short-break';
@@ -1602,7 +1609,7 @@ export const TEST_SCENARIOS: TestScenario[] = [
     run: async (harness: TestHarness) => {
       const startTime = Date.now();
       const normalized = normalizePostponeDurationOptions(Array.from({ length: 40 }, (_, index) => 2 + index * 3));
-      harness.assert(normalized.join(',') === '5,10,15,20,30,45,60', 'Legacy ranges should normalize to the approved preset set');
+      harness.assert(normalized.join(',') === '2,5,10,15,20,30,45,60', 'Legacy ranges should normalize to the approved preset set');
       harness.assert(normalizePostponeDurationOptions([5, 20]).join(',') === '5,20', 'Existing selections within the preset set should be preserved');
       harness.assert(TRANSITION_ACTIVITY_EXTENSION_OPTIONS.join(',') === '2,5,10,15', 'Transition overlay should expose exactly 2, 5, 10, and 15 minute choices');
       return {
@@ -1685,6 +1692,41 @@ export const TEST_SCENARIOS: TestScenario[] = [
       return {
         name: 'Scenario 25: Locked And Consecutive Idle Polls',
         passed: harness.getSteps().every((step) => step.passed),
+        duration: Date.now() - startTime,
+        steps: harness.getSteps(),
+      };
+    },
+  },
+  {
+    name: 'Scenario 26: Mega Break Integration',
+    description: 'Mega break priority, custom name, overlay, validation, and flow recovery',
+    run: async (harness: TestHarness) => {
+      const startTime = Date.now();
+      const schedule = harness.getSchedule();
+      schedule.megaBreak = { ...DEFAULT_MEGA_BREAK_CONFIG, enabled: true, name: 'Tea and Walk', durationMinutes: 5 };
+      harness.assert(validateSchedule(schedule).valid, 'Mega break schedule should validate');
+      harness.assert(!validateSchedule({ ...schedule, megaBreak: { ...schedule.megaBreak, durationMinutes: 2 } }).valid, 'Mega break duration below first tile should be rejected');
+      harness.assert(getPhaseDisplayLabel('mega-break', schedule) === 'Tea and Walk', 'Custom name should resolve');
+      harness.assert(resolveBreakConflict({ activeBreak: null, pendingBreak: 'long-break', pendingBreakDueAt: Date.now() }, 'mega-break').action === 'replace', 'Mega break should replace a postponed long break');
+      harness.assert(resolveBreakConflict({ activeBreak: null, pendingBreak: 'mega-break', pendingBreakDueAt: Date.now() }, 'long-break').action === 'skip', 'Long break should not replace Mega break');
+      const policy = getOverlayPolicy({ phase: 'mega-break', schedule, focusLockActive: false, isPaused: false, isPostponed: false, isWaitingForNextActivity: false });
+      harness.assert(policy.showOverlay && policy.fullscreen && policy.strictMode, 'Mega break should use configured overlay policy');
+      schedule.megaBreak = { ...schedule.megaBreak, strictModeEnabled: false, allowPostpone: true,
+        postponeOptionsMinutes: [10, 30], maxPostponesPerDay: 2, maxSkipsPerDay: 0 };
+      const customPolicy = getOverlayPolicy({ phase: 'mega-break', schedule, focusLockActive: false, isPaused: false, isPostponed: false, isWaitingForNextActivity: false });
+      harness.assert(!customPolicy.strictMode && customPolicy.allowPostpone, 'Mega break must honor its own strict and postpone settings');
+      harness.assert(phaseToBreakType('mega-break') === 'megaBreak', 'Mega phase must map to its own break type');
+      harness.assert(getMaxPostponesForBreakType(schedule, 'megaBreak') === 2, 'Mega postpone limit must be independent of the schedule-wide limit');
+      harness.assert(getPostponeOptionsForBreakType(schedule, 'megaBreak').join(',') === '2,10,30', 'Mega postpone options must be independent of the schedule-wide options');
+      harness.assert(validateSchedule(schedule).valid, 'Custom Mega break controls should validate');
+      harness.assert(!validateSchedule({ ...schedule, megaBreak: { ...schedule.megaBreak, maxSkipsPerDay: 16 } }).valid, 'Mega skip count must respect the daily cap');
+      const state = { ...harness.getState(), currentPhase: 'mega-break' as PhaseType, currentFlowStepIndex: undefined };
+      const normalized = normalizeSessionState(state, schedule);
+      harness.assert(normalized.state.currentPhase === 'mega-break', 'Recovery should preserve the active Mega break');
+      harness.assert(normalized.state.currentFlowStepIndex !== undefined, 'Recovery should restore a valid flow index');
+      return {
+        name: 'Scenario 26: Mega Break Integration',
+        passed: harness.getSteps().every(step => step.passed),
         duration: Date.now() - startTime,
         steps: harness.getSteps(),
       };

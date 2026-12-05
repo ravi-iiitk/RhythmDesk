@@ -20,6 +20,8 @@ import { app, BrowserWindow } from 'electron';
 import logger from './logger';
 import { trace } from './traceLogger';
 import { getHealthMonitor } from './healthMonitor';
+import { getRestBlockService } from './restBlockService';
+import { isFocusLockdownActive } from '../main/focusLockdown';
 
 // ============================================================
 // SHUTDOWN STATE
@@ -54,6 +56,10 @@ const SHUTDOWN_TIMEOUT_MS = 5000;
  * Initiate graceful shutdown
  */
 export async function initiateShutdown(reason: string = 'user_request'): Promise<void> {
+  // Check before beginning asynchronous cleanup: a later before-quit listener
+  // cannot undo a shutdown that this handler has already started.
+  if ((reason === 'app_quit' || reason === 'user_request')
+    && (getRestBlockService().isStrictDisciplineActive() || isFocusLockdownActive())) return;
   // Prevent duplicate shutdown
   if (shutdownState.isShuttingDown) {
     logger.warn('Shutdown', 'Shutdown already in progress');

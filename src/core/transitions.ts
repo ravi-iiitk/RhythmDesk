@@ -31,6 +31,7 @@ export enum TransitionType {
   PAUSE_ENDED = 'pause:ended',
   SHORT_BREAK_DUE = 'break:short:due',
   LONG_BREAK_DUE = 'break:long:due',
+  MEGA_BREAK_DUE = 'break:mega:due',
   
   // Schedule changes
   SCHEDULE_ACTIVATED = 'schedule:activated',
@@ -122,6 +123,7 @@ export function computeNextRuleBasedPhase(
       // Resume to pre-break phase if available
       return preBreakPhase && isWorkPhase(preBreakPhase) ? preBreakPhase : 'sit';
     case 'long-break':
+    case 'mega-break':
       // After long break, always start fresh with sit
       return 'sit';
     default:
@@ -144,6 +146,7 @@ export function computeThenRuleBasedPhase(nextPhase: PhaseType): PhaseType {
       return 'sit';
     case 'short-break':
     case 'long-break':
+    case 'mega-break':
       return 'sit'; // After break, return to sit
     default:
       return 'idle';
@@ -161,7 +164,7 @@ export function isWorkPhase(phase: PhaseType): boolean {
  * Check if a phase is a break phase
  */
 export function isBreakPhase(phase: PhaseType): boolean {
-  return phase === 'short-break' || phase === 'long-break';
+  return phase === 'short-break' || phase === 'long-break' || phase === 'mega-break';
 }
 
 /**
@@ -220,7 +223,7 @@ export function getPhaseDuration(
   flowStepIndex?: number
 ): number {
   // Flow-based: use flow step duration (except long-break)
-  if (isFlowBasedSchedule(schedule) && phase !== 'long-break' && flowStepIndex !== undefined) {
+  if (isFlowBasedSchedule(schedule) && phase !== 'long-break' && phase !== 'mega-break' && flowStepIndex !== undefined) {
     const flowSteps = schedule.flowSteps!;
     if (flowStepIndex >= 0 && flowStepIndex < flowSteps.length) {
       const step = flowSteps[flowStepIndex];
@@ -256,6 +259,8 @@ export function getPhaseDuration(
         schedule.longBreak?.durationMinutes ?? 
         schedule.longBreakDurationMinutes ?? 15
       );
+    case 'mega-break':
+      return minutesToMs(schedule.megaBreak?.durationMinutes ?? 30);
     default:
       return 0;
   }

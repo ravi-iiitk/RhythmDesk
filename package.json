@@ -1,6 +1,6 @@
 {
   "name": "rhythmdesk",
-  "version": "2.0.8",
+  "version": "2.0.29",
   "description": "A strict sit/stand posture and break enforcement desktop app for Linux",
   "main": "dist/main/main/main.js",
   "scripts": {
@@ -17,8 +17,13 @@
     "dist:appimage": "npm run build && electron-builder --linux AppImage",
     "dist:deb": "npm run build && electron-builder --linux deb",
     "test": "npm run build:main && node scripts/run-session-tests.js",
+    "test:collision": "npm run build:main && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-break-collision.js",
+    "test:calendar": "npm run build:main && node scripts/test-google-calendar.js && node scripts/test-calendar-access.js",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src --ext .ts,.tsx"
+    "lint": "eslint src --ext .ts,.tsx",
+    "test:discipline": "npm run build && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline-restart.js",
+    "test:regression": "npm run typecheck && npm run lint && npm run build && node scripts/run-session-tests.js && node scripts/test-emergency-math.js && node scripts/test-google-calendar.js && node scripts/test-calendar-access.js && node scripts/test-focus-guardian.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-break-collision.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-discipline-restart.js && xvfb-run -a env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron --no-sandbox scripts/test-app-regression.js",
+    "test:guardian": "npm run build:main && node scripts/test-focus-guardian.js"
   },
   "build": {
     "appId": "com.rhythmdesk.app",

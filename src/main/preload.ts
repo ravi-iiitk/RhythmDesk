@@ -4,11 +4,34 @@
  */
 
 import { contextBridge, ipcRenderer } from 'electron';
-import { IPC_CHANNELS } from '../shared/types';
+import { IPC_CHANNELS, UndoStatus, DisciplineSession, ImportantInterruption } from '../shared/types';
 import { OVERLAY_SYNC_CHANNELS } from '../core/overlaySync';
+import type { PlannedAccess } from '../shared/calendarAccess';
 
 // Type for the exposed API
 export interface RhythmDeskAPI {
+  getPlannedAccess: () => Promise<{ windows: PlannedAccess[]; promptedDate: string | null }>;
+  addPlannedAccess: (reason: PlannedAccess['reason'], start: number, end: number) => Promise<void>;
+  removePlannedAccess: (id: string) => Promise<void>;
+  markPlannedAccessPrompted: (date: string) => Promise<void>;
+  googleCalendarStatus: () => Promise<{ configured: boolean; accounts: { email: string; error: string | null; lastSyncedAt: number | null }[] }>;
+  googleCalendarChooseClient: () => Promise<boolean>;
+  googleCalendarConnect: () => Promise<void>;
+  googleCalendarDisconnect: (email: string) => Promise<void>;
+  googleCalendarRefresh: () => Promise<void>;
+  getDisciplineSessions: () => Promise<DisciplineSession[]>;
+  getDismissedDiscipline: () => Promise<{ sessionId: string; endsAt: number }[]>;
+  startDismissedDiscipline: (id: string) => Promise<void>;
+  saveDisciplineSession: (session: DisciplineSession) => Promise<DisciplineSession[]>;
+  deleteDisciplineSession: (id: string) => Promise<DisciplineSession[]>;
+  emergencyAccess: (edit: boolean) => Promise<{ released: boolean }>;
+  beginEmergencyChallenge: (previous: string[]) => Promise<{ prompt: string; index: number; total: number; timeLimitMs: number }>;
+  answerEmergencyChallenge: (answer: number) => Promise<{ correct: boolean; prompt?: string; index: number; total: number; complete: boolean; expired?: boolean }>;
+  cancelEmergencyChallenge: () => Promise<void>;
+  startInterruption: (reason: ImportantInterruption['reason'], minutes: number) => Promise<ImportantInterruption>;
+  getInterruption: () => Promise<ImportantInterruption | null>;
+  endInterruption: () => Promise<void>;
+
   // Config
   getConfig: () => Promise<any>;
   saveConfig: (config: any) => Promise<void>;
@@ -24,13 +47,15 @@ export interface RhythmDeskAPI {
   resume: () => Promise<void>;
   pauseForDuration: (minutes: number) => Promise<void>;
   postpone: (minutes: number) => Promise<boolean>;
-  skipPhase: () => Promise<void>;
+  skipPhase: () => Promise<boolean>;
   completePhase: () => Promise<void>;
-  resetSession: () => Promise<void>;
+  resetSession: () => Promise<boolean>;
   resetTodayCounters: () => Promise<void>;
-  shuffleFlow: () => Promise<void>;
-  reverseFlow: () => Promise<void>;
-  applyFlowOrder: () => Promise<void>;
+  getUndoStatus: () => Promise<UndoStatus | null>;
+  undoLastAction: () => Promise<boolean>;
+  shuffleFlow: () => Promise<{ success: boolean; message: string }>;
+  reverseFlow: () => Promise<{ success: boolean; message: string }>;
+  applyFlowOrder: () => Promise<boolean>;
   triggerPendingBreakNow: () => Promise<boolean>;
   startNextActivity: () => Promise<boolean>;
   restartCurrentActivity: () => Promise<boolean>;
@@ -82,6 +107,7 @@ export interface RhythmDeskAPI {
   
   // Event listeners
   onTimerTick: (callback: (tick: any) => void) => () => void;
+  onNavigateTo: (callback: (path: string) => void) => () => void;
   onPhaseChange: (callback: (data: any) => void) => () => void;
   onShowOverlay: (callback: (data: any) => void) => () => void;
   onHideOverlay: (callback: () => void) => () => void;
@@ -105,7 +131,28 @@ export interface RhythmDeskAPI {
 }
 
 const api: RhythmDeskAPI = {
+  getPlannedAccess: () => ipcRenderer.invoke('planned-access:get'),
+  addPlannedAccess: (reason, start, end) => ipcRenderer.invoke('planned-access:add', reason, start, end),
+  removePlannedAccess: id => ipcRenderer.invoke('planned-access:remove', id),
+  markPlannedAccessPrompted: date => ipcRenderer.invoke('planned-access:prompted', date),
+  googleCalendarStatus: () => ipcRenderer.invoke('google-calendar:status'),
+  googleCalendarChooseClient: () => ipcRenderer.invoke('google-calendar:choose-client'),
+  googleCalendarConnect: () => ipcRenderer.invoke('google-calendar:connect'),
+  googleCalendarDisconnect: email => ipcRenderer.invoke('google-calendar:disconnect', email),
+  googleCalendarRefresh: () => ipcRenderer.invoke('google-calendar:refresh'),
   // Config operations
+  getDisciplineSessions: () => ipcRenderer.invoke(IPC_CHANNELS.GET_DISCIPLINE_SESSIONS),
+  getDismissedDiscipline: () => ipcRenderer.invoke(IPC_CHANNELS.GET_DISMISSED_DISCIPLINE),
+  startDismissedDiscipline: (id) => ipcRenderer.invoke(IPC_CHANNELS.START_DISMISSED_DISCIPLINE, id),
+  saveDisciplineSession: (session) => ipcRenderer.invoke(IPC_CHANNELS.SAVE_DISCIPLINE_SESSION, session),
+  deleteDisciplineSession: (id) => ipcRenderer.invoke(IPC_CHANNELS.DELETE_DISCIPLINE_SESSION, id),
+  emergencyAccess: (edit) => ipcRenderer.invoke(IPC_CHANNELS.EMERGENCY_ACCESS, edit),
+  beginEmergencyChallenge: previous => ipcRenderer.invoke('emergency:begin-challenge', previous),
+  answerEmergencyChallenge: answer => ipcRenderer.invoke('emergency:answer-challenge', answer),
+  cancelEmergencyChallenge: () => ipcRenderer.invoke('emergency:cancel-challenge'),
+  startInterruption: (reason, minutes) => ipcRenderer.invoke(IPC_CHANNELS.START_INTERRUPTION, reason, minutes),
+  getInterruption: () => ipcRenderer.invoke(IPC_CHANNELS.GET_INTERRUPTION),
+  endInterruption: () => ipcRenderer.invoke(IPC_CHANNELS.END_INTERRUPTION),
   getConfig: () => ipcRenderer.invoke(IPC_CHANNELS.GET_CONFIG),
   saveConfig: (config) => ipcRenderer.invoke(IPC_CHANNELS.SAVE_CONFIG, config),
   getSchedules: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SCHEDULES),
@@ -124,6 +171,8 @@ const api: RhythmDeskAPI = {
   completePhase: () => ipcRenderer.invoke(IPC_CHANNELS.COMPLETE_PHASE),
   resetSession: () => ipcRenderer.invoke(IPC_CHANNELS.RESET_SESSION),
   resetTodayCounters: () => ipcRenderer.invoke(IPC_CHANNELS.RESET_TODAY_COUNTERS),
+  getUndoStatus: () => ipcRenderer.invoke(IPC_CHANNELS.GET_UNDO_STATUS),
+  undoLastAction: () => ipcRenderer.invoke(IPC_CHANNELS.UNDO_LAST_ACTION),
   shuffleFlow: () => ipcRenderer.invoke(IPC_CHANNELS.SHUFFLE_FLOW),
   reverseFlow: () => ipcRenderer.invoke(IPC_CHANNELS.REVERSE_FLOW),
   applyFlowOrder: () => ipcRenderer.invoke(IPC_CHANNELS.APPLY_FLOW_ORDER),
@@ -177,6 +226,11 @@ const api: RhythmDeskAPI = {
   devClearAllData: () => ipcRenderer.invoke(IPC_CHANNELS.DEV_CLEAR_ALL_DATA),
 
   // Event listeners with cleanup
+  onNavigateTo: (callback) => {
+    const handler = (_event: unknown, route: string) => callback(route);
+    ipcRenderer.on(IPC_CHANNELS.NAVIGATE_TO, handler);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.NAVIGATE_TO, handler);
+  },
   onTimerTick: (callback) => {
     const handler = (_event: any, tick: any) => callback(tick);
     ipcRenderer.on(IPC_CHANNELS.TIMER_TICK, handler);

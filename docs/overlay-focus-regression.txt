@@ -1,0 +1,30 @@
+RhythmDesk 2.0.14 - paused Focus overlay recovery (30 Nov 2026)
+
+Observed production evidence:
+- The 29 Nov 2026 08:08:40 PM launch log continued recording through 30 Nov.
+- Deep Work started at 4:30 PM while the schedule was already paused.
+- Resume and CLOSE_OVERLAY were repeatedly rejected while Focus remained active.
+- The renderer returned an empty overlay for paused work phases.
+- The systemd guardian repeatedly launched duplicate instances (1,524 restarts).
+
+Fix:
+- Keep Focus content and Resume visible when its activity is paused.
+- Permit Resume without changing the Focus deadline or releasing the screen lock.
+- Dismissing a pause reminder clears its flag and reveals the underlying Focus view.
+- Monitor the existing desktop instance before launching a replacement.
+- Stop only the guardian monitor at Focus expiry, preserving a recovered app.
+
+Validation:
+- New paused Focus regression reproduced an Empty renderer before the fix.
+- TypeScript, ESLint, all 26 timer scenarios, break collision/Undo tests,
+  Discipline recurrence/isolation/UI tests and six-process restart tests passed.
+- Full Electron app regression passed with paused scheduled/manual Focus,
+  overlay reload, reminder dismissal, Resume/deadline preservation, Focus
+  expiry releasing the window, and existing Discipline/strictness checks.
+- Guardian regression passed with real isolated processes: no duplicate launch,
+  replacement after kill, and stopping the monitor preserves its recovered app.
+- Virtual-display screenshot verified the timer, Focus deadline and Resume button.
+
+Commands:
+  npm run test:regression
+  npm run dist:deb

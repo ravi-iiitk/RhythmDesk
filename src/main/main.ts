@@ -12,13 +12,17 @@
 import { app, BrowserWindow, powerMonitor, globalShortcut, session } from 'electron';
 import { createMainWindow, showOverlay, closeOverlay, sendToAll, sendToOverlay, getMainWindow, getOverlayWindow, recoverOverlayIfNeeded, startMainWindowHealthCheck, setScreenLocked, showAndFocusMainWindow } from './windowManager';
 import logger from '../core/logger';
-import { createTray, updateTrayWithTick } from './tray';
+import { createTray, updateTrayWithTick, forceRefreshTrayMenu } from './tray';
+import { importantInterruption } from '../core/importantInterruption';
+import { googleCalendar } from './googleCalendar';
+import { plannedAccess } from '../core/plannedAccess';
+import { activeCalendarAccessWindow, combineAccessWindows } from '../shared/calendarAccess';
 import { registerIpcHandlers } from './ipc';
 import { getTimerEngine } from '../core/timerEngine';
 import { getOfficeFocusLockService } from '../core/officeFocusLockService';
 import { getRestBlockService } from '../core/restBlockService';
 import { IPC_CHANNELS, TimerTick, PhaseType } from '../shared/types';
-import configService from '../core/configService';
+import configService, { configStore } from '../core/configService';
 import { createDefaultSchedules } from './defaultSchedules';
 import { getOverlayPolicy, OverlayPolicyInput } from '../core/overlayPolicy';
 import { logRestBlockStart, logRestBlockTick, logRestBlockEnd } from '../core/overlayDebug';
@@ -50,6 +54,8 @@ import {
   logScheduleStopped,
   logFocusLockStarted,
   logFocusLockEnded,
+  logDisciplineStarted,
+  logDisciplineEnded,
   logRestBlockStarted,
   logRestBlockEnded,
   pruneActivityLog,
@@ -66,6 +72,7 @@ import {
  * detecting "missed heartbeats" on a closed overlay and recreating it.
  */
 function safeCloseOverlay(): void {
+  if (getRestBlockService().isDisciplineActive()) return;
   const syncService = getOverlaySyncService();
   if (syncService.getState().isOverlayActive) {
     syncService.stop();
@@ -105,7 +112,11 @@ function getOverlayPolicyForState(phase: PhaseType): ReturnType<typeof getOverla
     currentFlowStep,
   };
   
-  return getOverlayPolicy(input);
+  const policy = getOverlayPolicy(input);
+  if (configStore.isEmergencyRecoveryPaused() && state.isPaused && !input.focusLockActive) {
+    return { ...policy, showOverlay: false };
+  }
+  return policy;
 }
 
 function initialize(): void {
@@ -147,7 +158,7 @@ function initialize(): void {
 
   // Clean up on quit — but block during focus lockdown
   app.on('before-quit', (event) => {
-    if (isFocusLockdownActive()) {
+    if (getRestBlockService().isStrictDisciplineActive() || isFocusLockdownActive()) {
       logger.warn('Main', 'before-quit blocked — focus session is active');
       event.preventDefault();
       return;
@@ -182,8 +193,12 @@ function initialize(): void {
       createDefaultSchedules();
     }
 
+    let calendarInitialized = false;
+    const calendarReady = googleCalendar.load().then(() => { calendarInitialized = true; })
+      .catch(error => { logger.error('Main', 'Could not load Google Calendar account storage', { error: String(error) }); });
+
     // Register IPC handlers
-    registerIpcHandlers();
+    registerIpcHandlers(calendarReady);
 
     // Sync autostart .desktop file with saved setting
     const startupSettings = configService.getGeneralSettings();
@@ -242,7 +257,7 @@ function initialize(): void {
       // 3. Stop any active rest block
       const restBlock = getRestBlockService();
       if (restBlock.isActive()) {
-        restBlock.stop();
+        restBlock.stopForEmergency();
       }
       // 4. Clear water reminder if active
       if (timerEng.isWaterReminderActive()) {
@@ -274,7 +289,7 @@ function initialize(): void {
       }
       const restBlock = getRestBlockService();
       if (restBlock.isActive()) {
-        restBlock.stop();
+        restBlock.stopForEmergency();
       }
       if (timerEng.isWaterReminderActive()) {
         timerEng.dismissWaterReminder();
@@ -303,7 +318,7 @@ function initialize(): void {
           safeCloseOverlay();
           if (!timerEng.getState().isPaused) timerEng.pause();
           const rb = getRestBlockService();
-          if (rb.isActive()) rb.stop();
+          if (rb.isActive()) rb.stopForEmergency();
           if (timerEng.isWaterReminderActive()) timerEng.dismissWaterReminder();
         });
       }
@@ -326,7 +341,7 @@ function initialize(): void {
           safeCloseOverlay();
           if (!timerEng.getState().isPaused) timerEng.pause();
           const rb = getRestBlockService();
-          if (rb.isActive()) rb.stop();
+          if (rb.isActive()) rb.stopForEmergency();
           if (timerEng.isWaterReminderActive()) timerEng.dismissWaterReminder();
         });
       }
@@ -397,7 +412,7 @@ function initialize(): void {
       timerWatchdog.reportTick(tick.phaseRemainingMs);
       
       // Check focus session on every tick (1 s) for precise start/end detection
-      getFocusSessionService().check(timerEngine.getCurrentSchedule(), Date.now());
+      getFocusSessionService().check(getRestBlockService().isDisciplineActive() ? null : timerEngine.getCurrentSchedule(), Date.now());
 
       // Send tick to all renderer windows
       sendToAll(IPC_CHANNELS.TIMER_TICK, tick);
@@ -425,11 +440,11 @@ function initialize(): void {
       }
 
       // Play appropriate sound for the phase change
-      if (data.newPhase === 'short-break' || data.newPhase === 'long-break') {
+      if (data.newPhase === 'short-break' || data.newPhase === 'long-break' || data.newPhase === 'mega-break') {
         playSound('break_start');
       } else if (data.newPhase === 'sit-to-stand-transition' || data.newPhase === 'stand-to-sit-transition') {
         playSound('transition_start');
-      } else if ((data.prevPhase === 'short-break' || data.prevPhase === 'long-break') && 
+      } else if ((data.prevPhase === 'short-break' || data.prevPhase === 'long-break' || data.prevPhase === 'mega-break') &&
                  (data.newPhase === 'sit' || data.newPhase === 'stand')) {
         playSound('break_end');
       }
@@ -473,7 +488,7 @@ function initialize(): void {
         // DO NOT start for transitions — they are too short (30s) and the watchdog's
         // grace period (8s) + detection time (10s) causes false-positive "stale" detection
         // that destroys and recreates the overlay mid-transition, making it look frozen.
-        const isLongPhase = data.newPhase === 'short-break' || data.newPhase === 'long-break' || data.newPhase === 'custom';
+        const isLongPhase = data.newPhase === 'short-break' || data.newPhase === 'long-break' || data.newPhase === 'mega-break' || data.newPhase === 'custom';
         if (isLongPhase && !isRestBlockActive && !overlaySyncService.getState().isOverlayActive) {
           overlaySyncService.start(
             () => sendToOverlay(OVERLAY_SYNC_CHANNELS.HEARTBEAT_REQUEST, {}),
@@ -518,7 +533,7 @@ function initialize(): void {
       }
       // If the schedule changed (or was deactivated), re-evaluate focus session immediately.
       // This handles: schedule deactivated, schedule switched, schedule deleted.
-      getFocusSessionService().check(schedule, Date.now());
+      getFocusSessionService().check(getRestBlockService().isDisciplineActive() ? null : schedule, Date.now());
     });
 
     // Handle postpone - close overlay when user postpones
@@ -526,7 +541,7 @@ function initialize(): void {
       playSound('postpone');
       // Don't close overlay if RestBlock is active
       const restBlockService = getRestBlockService();
-      if (!restBlockService.isActive()) {
+      if (!restBlockService.isActive() && !getOverlayPolicyForState(timerEngine.getState().currentPhase).showOverlay) {
         safeCloseOverlay();
       }
     });
@@ -539,6 +554,7 @@ function initialize(): void {
 
     // Handle pause reminder - show overlay every 5 min when paused
     timerEngine.on('pauseReminder', (data: { pausedForMs: number; pausedAt: number }) => {
+      if (importantInterruption.get()) return;
       logger.info('Main', 'Showing pause reminder overlay', { pausedForMs: data.pausedForMs });
       setPauseReminderShowing(true);
       showOverlay(false); // Non-strict, dismissible overlay
@@ -565,6 +581,7 @@ function initialize(): void {
     // Strict/kiosk mode prevents closing and refocuses on blur, which causes a frozen
     // fullscreen overlay if the React component fails to render the dismiss button.
     timerEngine.on('waterReminder', (data: { triggeredAt: number }) => {
+      if (importantInterruption.get()) return;
       logger.info('Main', 'Showing water reminder overlay (non-strict)');
       showOverlay(false); // NON-strict — user can always escape
 
@@ -756,16 +773,29 @@ function initialize(): void {
     });
     
     restBlockService.on('started', () => {
-      playSound('rest_block_start');
+      const isDiscipline = restBlockService.isDisciplineActive();
+      if (isDiscipline) {
+        getFocusSessionService().forceEnd();
+        if (officeFocusLockService.isActive()) officeFocusLockService.stop();
+        const mainWin = getMainWindow();
+        if (mainWin && isFocusLockdownActive()) exitFocusLockdown(mainWin);
+        timerEngine.clearFocusSessionState();
+        timerEngine.dismissWaterReminder();
+        clearPauseReminderFlag();
+      } else {
+        playSound('rest_block_start');
+      }
       // When Rest Block starts, pause the normal timer flow and show overlay
       logger.info('Main', 'Rest block started - pausing timer and showing overlay');
       const restState = restBlockService.getState();
       logRestBlockStart(restState.name, restState.durationMs, restState.isStrictMode);
-      logRestBlockStarted(restState.name, restState.durationMs);
+      if (isDiscipline) logDisciplineStarted(restState.name, restState.durationMs);
+      else logRestBlockStarted(restState.name, restState.durationMs);
       
       // Preserve a pause that existed before the Rest Block. Only resume the
       // timer when this Rest Block was the action that paused it.
-      restBlockPausedTimer = !timerEngine.getState().isPaused;
+      restBlockPausedTimer = restState.resumeTimerOnEnd ?? !timerEngine.getState().isPaused;
+      if (isDiscipline) restBlockService.setDisciplineResumeTimer(restBlockPausedTimer);
       if (restBlockPausedTimer) {
         timerEngine.pause(true);
       }
@@ -812,16 +842,19 @@ function initialize(): void {
       });
     });
 
-    restBlockService.on('stopped', () => {
-      playSound('rest_block_end');
+    restBlockService.on('stopped', (endedState, reason) => {
+      if (endedState.kind !== 'discipline') playSound('rest_block_end');
       // When Rest Block stops, resume timer and check if overlay should close
       logger.info('Main', 'Rest block stopped - resuming timer');
-      logRestBlockEnd('manual', 'user stopped');
-      logRestBlockEnded('Rest Block', undefined);
+      logRestBlockEnd(reason === 'expired' ? 'expired' : 'manual', reason);
+      if (endedState.kind === 'discipline') logDisciplineEnded(endedState.name, endedState.durationMs - endedState.remainingMs, reason);
+      else logRestBlockEnded(endedState.name, endedState.durationMs - endedState.remainingMs);
       
       if (restBlockPausedTimer) {
         restBlockPausedTimer = false;
-        timerEngine.resume(true);
+        if (importantInterruption.get()?.source === 'calendar-or-planned') {
+          importantInterruption.claimPausedTimer(timerEngine.getState().activeScheduleId);
+        } else timerEngine.resume(true);
       }
       const currentPhase = timerEngine.getState().currentPhase;
       const policy = getOverlayPolicyForState(currentPhase);
@@ -832,24 +865,8 @@ function initialize(): void {
       sendToAll(IPC_CHANNELS.REST_BLOCK_CHANGED, restBlockService.getState());
     });
 
-    restBlockService.on('expired', () => {
-      playSound('rest_block_end');
-      // Rest Block timer expired - resume timer and check overlay
-      logger.info('Main', 'Rest block expired - resuming timer');
-      logRestBlockEnd('expired', 'timer completed');
-      logRestBlockEnded('Rest Block', undefined);
-      
-      if (restBlockPausedTimer) {
-        restBlockPausedTimer = false;
-        timerEngine.resume(true);
-      }
-      const currentPhase = timerEngine.getState().currentPhase;
-      const policy = getOverlayPolicyForState(currentPhase);
-      
-      if (!policy.showOverlay) {
-        safeCloseOverlay();
-      }
-      sendToAll(IPC_CHANNELS.REST_BLOCK_CHANGED, restBlockService.getState());
+    restBlockService.on('disciplineRecoveredExpired', (endedState) => {
+      if (endedState.resumeTimerOnEnd) timerEngine.resume(true);
     });
 
     // Prune old activity log entries on startup
@@ -867,7 +884,8 @@ function initialize(): void {
     if (
       persistedState.isFocusSessionActive &&
       persistedState.focusSessionEndsAt !== null &&
-      persistedState.focusSessionEndsAt > now
+      persistedState.focusSessionEndsAt > now &&
+      !focusSessionService.isOccurrenceDismissed(persistedState.activeScheduleId, persistedState.activeFocusSessionId, persistedState.focusSessionEndsAt, now)
     ) {
       const mainWin = getMainWindow();
       if (mainWin) {
@@ -881,7 +899,10 @@ function initialize(): void {
         const msRemaining = persistedState.focusSessionEndsAt - now;
         setTimeout(() => {
           const win = getMainWindow();
-          if (win && isFocusLockdownActive()) {
+          const current = timerEngine.getState();
+          if (win && isFocusLockdownActive()
+            && current.activeFocusSessionId === persistedState.activeFocusSessionId
+            && current.focusSessionEndsAt === persistedState.focusSessionEndsAt) {
             logger.info('Main', 'Focus session time elapsed after restart — releasing lockdown');
             exitFocusLockdown(win);
             timerEngine.clearFocusSessionState();
@@ -941,11 +962,79 @@ function initialize(): void {
       logger.info('Main', 'Focus session lockdown ended', { name: session.name });
     });
 
+    importantInterruption.on('started', () => {
+      clearPauseReminderFlag();
+      timerEngine.dismissWaterReminder();
+      const win = getMainWindow();
+      if (win && isFocusLockdownActive()) exitFocusLockdown(win);
+      closeOverlay();
+      sendToAll(IPC_CHANNELS.FOCUS_LOCKDOWN_CHANGED, getFocusLockdownState());
+      forceRefreshTrayMenu('important interruption started');
+    });
+    importantInterruption.on('ended', (ended: import('../shared/types').ImportantInterruption) => {
+      clearPauseReminderFlag();
+      if (ended.source === 'calendar-or-planned' && ended.pausedByAccess && timerEngine.getState().isPaused
+        && timerEngine.getState().activeScheduleId === ended.pausedScheduleId) {
+        if (restBlockService.isActive()) {
+          restBlockPausedTimer = true;
+          if (restBlockService.isDisciplineActive()) restBlockService.setDisciplineResumeTimer(true);
+        } else timerEngine.resume(true);
+      }
+      restBlockService.checkDiscipline();
+      focusSessionService.check(restBlockService.isDisciplineActive() ? null : timerEngine.getCurrentSchedule(), Date.now());
+      const win = getMainWindow();
+      const state = timerEngine.getState();
+      if (win && !restBlockService.isDisciplineActive()
+        && (focusSessionService.isActive() || state.isFocusSessionActive || officeFocusLockService.isActive())) {
+        const manual = !focusSessionService.isActive() && !state.isFocusSessionActive;
+        enterFocusLockdown(win, { lockWindow: false, manageGuardian: !manual, source: manual ? 'manual' : 'scheduled' });
+        sendToAll(IPC_CHANNELS.FOCUS_LOCKDOWN_CHANGED, getFocusLockdownState());
+      }
+      forceRefreshTrayMenu('important interruption ended');
+      ensureOverlayIfRequired();
+    });
+    const reconcileAccess = () => {
+      const now = Date.now();
+      const windows = combineAccessWindows(googleCalendar.windows(), plannedAccess.list(now));
+      const active = activeCalendarAccessWindow(windows, now);
+      if (active) importantInterruption.updateWindow(active.end);
+      importantInterruption.expireIfNeeded();
+      const existing = importantInterruption.get();
+      const statuses = googleCalendar.status().accounts;
+      const allCalendarsFresh = calendarInitialized && statuses.every(account => account.lastSyncedAt !== null && !account.error);
+      if (!active && existing?.source === 'calendar-or-planned' && allCalendarsFresh) {
+        importantInterruption.end();
+        return;
+      }
+      if (!active) return;
+      if (existing?.source === 'calendar-or-planned') {
+        const state = timerEngine.getState();
+        if (!state.isPaused && state.currentPhase !== 'idle') {
+          timerEngine.pause(true);
+          importantInterruption.claimPausedTimer(state.activeScheduleId);
+        }
+      } else if (!existing) {
+        const state = timerEngine.getState();
+        const shouldPause = !state.isPaused && state.currentPhase !== 'idle';
+        if (shouldPause) timerEngine.pause(true);
+        const planned = plannedAccess.list(now).find(window => active.eventIds.includes(`planned:${window.id}`));
+        importantInterruption.startWindow(active.end, planned?.reason ?? 'Calendar event', shouldPause, state.activeScheduleId);
+      }
+    };
+    const refreshCalendars = () => { void calendarReady.then(() => googleCalendar.refresh()).then(reconcileAccess).catch(error => logger.warn('Main', 'Google Calendar sync failed', { error: String(error) })); };
+    setInterval(reconcileAccess, 1000);
+    setInterval(refreshCalendars, 60000);
+    reconcileAccess();
+    refreshCalendars();
+
     // Periodic focus session check (every 30 s) — also runs on tick for precision
     setInterval(() => {
       const schedule = timerEngine.getCurrentSchedule();
-      focusSessionService.check(schedule, Date.now());
+      focusSessionService.check(getRestBlockService().isDisciplineActive() ? null : schedule, Date.now());
     }, 30_000);
+
+    // Restore an in-progress away session before any schedule can run.
+    restBlockService.checkDiscipline();
 
     // Start the timer
     timerEngine.start();
@@ -961,6 +1050,7 @@ function initialize(): void {
     // WATCHDOG: Periodically check overlay health during rest blocks
     // This ensures long rest blocks don't get stuck due to overlay issues
     setInterval(() => {
+      if (importantInterruption.get()) return;
       const restBlockService = getRestBlockService();
       if (restBlockService.isActive()) {
         const restState = restBlockService.getState();
@@ -997,12 +1087,14 @@ function initialize(): void {
     });
     
     powerMonitor.on('unlock-screen', () => {
+      restBlockService.checkDiscipline();
       setScreenLocked(false);
       idleDetector.setScreenLocked(false);
       logger.info('Main', 'Screen unlocked - checking overlay health');
       
       // Delay recovery slightly to let the display compositor settle
       setTimeout(() => {
+        if (importantInterruption.get()) return;
         const currentPhase = timerEngine.getState().currentPhase;
         const policy = getOverlayPolicyForState(currentPhase);
         const restBlockActive = getRestBlockService().isActive();
@@ -1052,6 +1144,7 @@ function initialize(): void {
     
     // Also handle system resume (suspend/hibernate)
     powerMonitor.on('resume', () => {
+      restBlockService.checkDiscipline();
       idleDetector.setScreenLocked(false);
       logger.info('Main', 'System resumed from suspend - checking overlay');
       // If the system was suspended while we had an idle auto-pause pending,
@@ -1062,6 +1155,7 @@ function initialize(): void {
       }
       // Same recovery logic as unlock, but with longer delay for system wake
       setTimeout(() => {
+        if (importantInterruption.get()) return;
         const state = timerEngine.getState();
         const currentPhase = state.currentPhase;
         const policy = getOverlayPolicyForState(currentPhase);
@@ -1152,6 +1246,7 @@ function initialize(): void {
  * Called periodically to auto-reopen accidentally closed overlays
  */
 function ensureOverlayIfRequired(): void {
+  if (importantInterruption.get()) return;
   const timerEngine = getTimerEngine();
   const state = timerEngine.getState();
   const currentPhase = state.currentPhase;

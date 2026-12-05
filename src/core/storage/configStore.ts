@@ -13,6 +13,9 @@
 import Store from 'electron-store';
 import {
   Schedule,
+  DisciplineSession,
+  DisciplineRuntime,
+  ImportantInterruption,
   GeneralSettings,
   RestBlockPreset,
   DEFAULT_GENERAL_SETTINGS,
@@ -20,11 +23,17 @@ import {
   DEFAULT_TRANSITION_CONFIG,
   DEFAULT_SHORT_BREAK_CONFIG,
   DEFAULT_LONG_BREAK_CONFIG,
+  DEFAULT_MEGA_BREAK_CONFIG,
 } from '../../shared/types';
 import logger from '../logger';
 
 // Schema for electron-store type safety
 interface ConfigStoreSchema {
+  importantInterruption: ImportantInterruption | null;
+  disciplineSessions: DisciplineSession[];
+  disciplineRuntime: DisciplineRuntime;
+  focusDismissedOccurrences: Record<string, number>;
+  emergencyRecoveryPaused: boolean;
   schedules: Schedule[];
   generalSettings: GeneralSettings;
   restBlockPresets: RestBlockPreset[];
@@ -44,6 +53,7 @@ function migrateSchedule(schedule: Partial<Schedule> & { id: string; name: strin
     return {
       ...schedule,
       priority: schedule.priority ?? 0,
+      megaBreak: { ...DEFAULT_MEGA_BREAK_CONFIG, ...schedule.megaBreak },
     } as Schedule;
   }
 
@@ -102,6 +112,7 @@ function migrateSchedule(schedule: Partial<Schedule> & { id: string; name: strin
       maxPostponesPerDay: Math.max(1, Math.floor(legacyMaxPostpones / 2)),
       maxSkipsPerDay: Math.max(0, Math.floor(legacyMaxSkips / 2)),
     },
+    megaBreak: { ...DEFAULT_MEGA_BREAK_CONFIG, ...schedule.megaBreak },
     createdAt: schedule.createdAt,
   };
 }
@@ -117,6 +128,11 @@ class ConfigStore {
     this.store = new Store<ConfigStoreSchema>({
       name: 'config',
       defaults: {
+        importantInterruption: null,
+        disciplineSessions: [],
+        disciplineRuntime: { active: null, dismissed: {} },
+        focusDismissedOccurrences: {},
+        emergencyRecoveryPaused: false,
         schedules: [],
         generalSettings: { ...DEFAULT_GENERAL_SETTINGS },
         restBlockPresets: [...DEFAULT_REST_BLOCK_PRESETS],
@@ -198,7 +214,21 @@ class ConfigStore {
   // ===== Schedules =====
 
   getSchedules(): Schedule[] {
-    return this.store.get('schedules') ?? [];
+    return (this.store.get('schedules') ?? []).map(raw => {
+      const schedule = migrateSchedule(raw);
+      if (schedule.breakControlsIndependent) return schedule;
+      // Preserve the effective choices from the old master switches until the
+      // user changes them. The editor then saves the independent settings.
+      const allowSkip = !schedule.noSkipEnabled;
+      const allowPostpone = schedule.allowPostpone ?? true;
+      return {
+        ...schedule,
+        breakControlsIndependent: true,
+        shortBreak: { ...schedule.shortBreak, allowSkip, allowPostpone: allowPostpone && (schedule.shortBreak.allowPostpone ?? true) },
+        longBreak: { ...schedule.longBreak, allowSkip, allowPostpone: allowPostpone && (schedule.longBreak.allowPostpone ?? true) },
+        megaBreak: schedule.megaBreak ? { ...schedule.megaBreak, allowSkip } : undefined,
+      };
+    });
   }
 
   getScheduleById(id: string): Schedule | undefined {
@@ -247,6 +277,43 @@ class ConfigStore {
     this.store.set('generalSettings', settings);
     logger.debug('ConfigStore', 'General settings saved');
   }
+
+  getDisciplineSessions(): DisciplineSession[] {
+    return this.store.get('disciplineSessions') ?? [];
+  }
+
+  saveDisciplineSession(session: DisciplineSession): void {
+    const sessions = this.getDisciplineSessions();
+    const index = sessions.findIndex(s => s.id === session.id);
+    if (index < 0) sessions.push(session);
+    else sessions[index] = session;
+    this.store.set('disciplineSessions', sessions);
+  }
+
+  deleteDisciplineSession(id: string): void {
+    this.store.set('disciplineSessions', this.getDisciplineSessions().filter(s => s.id !== id));
+  }
+
+  getDisciplineRuntime(): DisciplineRuntime {
+    return this.store.get('disciplineRuntime') ?? { active: null, dismissed: {} };
+  }
+
+  saveDisciplineRuntime(runtime: DisciplineRuntime): void {
+    this.store.set('disciplineRuntime', runtime);
+  }
+
+  getFocusDismissedOccurrences(): Record<string, number> {
+    return this.store.get('focusDismissedOccurrences') ?? {};
+  }
+
+  saveFocusDismissedOccurrences(dismissed: Record<string, number>): void {
+    this.store.set('focusDismissedOccurrences', dismissed);
+  }
+
+  isEmergencyRecoveryPaused(): boolean { return this.store.get('emergencyRecoveryPaused') ?? false; }
+  getImportantInterruption(): ImportantInterruption | null { return this.store.get('importantInterruption') ?? null; }
+  setImportantInterruption(value: ImportantInterruption | null): void { this.store.set('importantInterruption', value); }
+  setEmergencyRecoveryPaused(value: boolean): void { this.store.set('emergencyRecoveryPaused', value); }
 
   // ===== Rest Block Presets =====
 

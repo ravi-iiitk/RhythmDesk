@@ -39,6 +39,7 @@ export function getPhaseDisplayLabel(
   schedule?: Schedule | null,
   flowStepIndex?: number
 ): string {
+  if (phase === 'mega-break') return schedule?.megaBreak?.name?.trim() || 'Mega Break';
   // For flow-based schedules, try to get custom label from flow step
   if (schedule && isFlowBasedSchedule(schedule) && flowStepIndex !== undefined) {
     const flowSteps = schedule.flowSteps;

@@ -180,7 +180,7 @@ function checkFlowIndexPhaseConsistency(
   // Long breaks restart the flow. A short break can also interrupt a flow
   // step (for example, an ad-hoc break), in which case its saved flow index
   // intentionally remains on the interrupted work step.
-  if (state.currentPhase === 'long-break') return;
+  if (state.currentPhase === 'long-break' || state.currentPhase === 'mega-break') return;
   if (state.currentPhase === 'short-break'
     && state.interruptedPhase !== null
     && state.interruptedFlowIndex === state.currentFlowStepIndex) return;
@@ -382,7 +382,7 @@ function isWorkPhase(phase: PhaseType): boolean {
 }
 
 function isBreakPhase(phase: PhaseType): boolean {
-  return phase === 'short-break' || phase === 'long-break';
+  return phase === 'short-break' || phase === 'long-break' || phase === 'mega-break';
 }
 
 // ============================================================
@@ -424,8 +424,8 @@ export const TRANSITION_PRECONDITIONS: Record<string, TransitionPrecondition[]> 
     },
     {
       name: 'PRECOND-SKIP-3',
-      check: (_state, ctx) => !ctx.schedule?.noSkipEnabled,
-      message: 'Skip disabled for this schedule',
+      check: (state, ctx) => ['short-break', 'long-break', 'mega-break'].includes(state.currentPhase) || !ctx.schedule?.noSkipEnabled,
+      message: 'Activity skip disabled for this schedule',
     },
   ],
   

@@ -18,8 +18,10 @@
 import { BrowserWindow, screen, app } from 'electron';
 import * as path from 'path';
 import logger from '../core/logger';
+import { getRestBlockService } from '../core/restBlockService';
 import { logOverlayShow, logOverlayHide, logOverlayCrash, logOverlayRecovered, logOverlayEvent } from '../core/overlayDebug';
 import { getOverlaySyncService } from '../core/overlaySync';
+import { importantInterruption } from '../core/importantInterruption';
 
 let mainWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
@@ -294,7 +296,7 @@ export function onMainWindowHealthCheckResponse(): void {
  * - Note: Some Linux WMs may still allow Alt+Tab; this is a WM limitation
  */
 export function createOverlayWindow(strictMode: boolean = false): BrowserWindow {
-  strictMode = strictMode || focusLockdownActive();
+  strictMode = strictMode || focusLockdownActive() || getRestBlockService().isStrictDisciplineActive();
 
   // If overlay exists with different strict mode, destroy and recreate
   if (overlayWindow && !overlayWindow.isDestroyed()) {
@@ -484,7 +486,8 @@ export function createOverlayWindow(strictMode: boolean = false): BrowserWindow 
  * Always recreates if strict mode changed to ensure correct behavior
  */
 export function showOverlay(strictMode: boolean = false): void {
-  strictMode = strictMode || focusLockdownActive();
+  if (importantInterruption.get()) return;
+  strictMode = strictMode || focusLockdownActive() || getRestBlockService().isStrictDisciplineActive();
   logOverlayShow('requested', strictMode);
   
   if (!overlayWindow || overlayWindow.isDestroyed() || currentOverlayStrictMode !== strictMode) {
@@ -513,6 +516,7 @@ export function hideOverlay(): void {
  * In strict mode, this should only be called when phase completes
  */
 export function closeOverlay(): void {
+  if (getRestBlockService().isDisciplineActive() && !importantInterruption.get()) return;
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     logOverlayHide('close requested');
     // Stop heartbeat watchdog to prevent stale recovery on dead overlay
@@ -580,6 +584,7 @@ export function isOverlayHealthy(): boolean {
  * Used by watchdog to ensure overlay stays alive during long rest blocks
  */
 export function recoverOverlayIfNeeded(strictMode: boolean, forceRecreate: boolean = false): boolean {
+  if (importantInterruption.get()) return false;
   if (!forceRecreate && isOverlayHealthy()) {
     return false; // No recovery needed
   }

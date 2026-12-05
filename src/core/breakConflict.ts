@@ -4,14 +4,14 @@
  * Implements the break conflict policy to ensure the runtime never holds
  * conflicting break states.
  * 
- * BREAK PRIORITY: Long Break > Short Break
+ * BREAK PRIORITY: Mega Break > Long Break > Short Break
  * 
  * CONFLICT RULES:
  * 
  * 1. At most one active break at a time
  * 2. At most one pending break at a time
  * 3. Never allow: active break + same-type pending break
- * 4. Long break supersedes short break
+ * 4. Higher-tier breaks supersede lower-tier breaks
  * 
  * FLOW MODE RULES:
  * - If pending break exists and flow reaches break step, skip the break step
@@ -24,7 +24,7 @@
 import { PhaseType } from '../shared/types';
 import logger from './logger';
 
-export type BreakPhaseType = 'short-break' | 'long-break';
+export type BreakPhaseType = 'short-break' | 'long-break' | 'mega-break';
 
 /**
  * Break priority levels (higher number = higher priority)
@@ -32,13 +32,14 @@ export type BreakPhaseType = 'short-break' | 'long-break';
 export const BREAK_PRIORITY: Record<BreakPhaseType, number> = {
   'short-break': 1,
   'long-break': 2,
+  'mega-break': 3,
 };
 
 /**
  * Check if a phase is a break phase
  */
 export function isBreakPhase(phase: PhaseType): phase is BreakPhaseType {
-  return phase === 'short-break' || phase === 'long-break';
+  return phase === 'short-break' || phase === 'long-break' || phase === 'mega-break';
 }
 
 /**

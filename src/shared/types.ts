@@ -14,19 +14,25 @@ export type PhaseType =
   | 'stand-to-sit-transition'
   | 'short-break'
   | 'long-break'
+  | 'mega-break'
   | 'custom'
   | 'idle';
 
 // Break/transition types for per-break configuration
-export type BreakType = 'sitToStandTransition' | 'standToSitTransition' | 'shortBreak' | 'longBreak';
+export type BreakType = 'sitToStandTransition' | 'standToSitTransition' | 'shortBreak' | 'longBreak' | 'megaBreak';
 
 // Schedule mode: rule-based (existing) or flow-based (new)
 export type ScheduleMode = 'rule-based' | 'flow-based';
 
-export const POSTPONE_DURATION_PRESETS = [5, 10, 15, 20, 30, 45, 60] as const;
+export const POSTPONE_DURATION_PRESETS = [2, 5, 10, 15, 20, 30, 45, 60] as const;
 export const DEFAULT_POSTPONE_DURATION_OPTIONS = [...POSTPONE_DURATION_PRESETS];
 export const DEFAULT_EXTEND_DURATION_OPTIONS = [5, 10, 15];
 export const TRANSITION_ACTIVITY_EXTENSION_OPTIONS = [2, 5, 10, 15];
+export function normalizeTransitionExtensionOptions(options?: number[]): number[] {
+  if (!options || options.length === 0) return [...TRANSITION_ACTIVITY_EXTENSION_OPTIONS];
+  const valid = TRANSITION_ACTIVITY_EXTENSION_OPTIONS.filter(option => options.includes(option));
+  return valid.length ? valid : [...TRANSITION_ACTIVITY_EXTENSION_OPTIONS];
+}
 export const MAX_DAILY_ACTION_COUNT = 15;
 export const MAX_TRANSITION_EXTENSIONS_PER_DAY = 10;
 
@@ -57,6 +63,10 @@ export function normalizePostponeDurationOptions(
   return POSTPONE_DURATION_PRESETS.filter((value) => selected.has(value));
 }
 
+export function withTwoMinutePostpone(options?: number[]): number[] {
+  return [...new Set([2, ...normalizePostponeDurationOptions(options)])];
+}
+
 /**
  * Focus Session — a time-bounded strict-focus block within a schedule.
  * While active the app takes over the screen: fullscreen, always-on-top,
@@ -76,7 +86,7 @@ export interface FocusSession {
   mode?: FocusSessionMode;
 }
 
-// Flow step types (subset of PhaseType, excluding idle and long-break which remains rule-based)
+// Flow step types (subset of PhaseType, excluding rule-based Long/Mega interrupts and idle)
 export type FlowStepType = 
   | 'sit'
   | 'stand'
@@ -121,6 +131,7 @@ export enum TimerEvent {
   PHASE_COMPLETED = 'phase:completed',
   SHORT_BREAK_DUE = 'break:short:due',
   LONG_BREAK_DUE = 'break:long:due',
+  MEGA_BREAK_DUE = 'break:mega:due',
   POSTPONE_REQUESTED = 'postpone:requested',
   POSTPONE_ENDED = 'postpone:ended',
   PAUSE_STARTED = 'pause:started',
@@ -149,8 +160,15 @@ export interface BreakConfig {
   allowPostpone: boolean;
   postponeOptionsMinutes: number[];
   maxPostponesPerDay: number;
+  allowSkip?: boolean;
   maxSkipsPerDay?: number;
 }
+
+export interface MegaBreakConfig extends BreakConfig {
+  name: string;
+}
+
+export const MEGA_BREAK_DURATION_TILES = [5, 10, 15, 20, 30, 45, 60] as const;
 
 // Schedule configuration
 export interface Schedule {
@@ -183,6 +201,8 @@ export interface Schedule {
 
   // Maximum times a transition activity can be deferred per day.
   maxTransitionExtensionsPerDay?: number;
+  strictTransitions?: boolean;
+  transitionExtensionOptionsMinutes?: number[];
   
   // Work phase durations (used in rule-based mode)
   sitMinutes: number;
@@ -195,6 +215,9 @@ export interface Schedule {
   };
   shortBreak: BreakConfig;
   longBreak: BreakConfig;
+  megaBreak?: MegaBreakConfig;
+  // Older schedules used activity switches as masters for break controls.
+  breakControlsIndependent?: boolean;
   
   // Legacy fields (kept for migration, will be removed in future)
   // @deprecated Use transitions.sitToStand.durationSeconds
@@ -244,12 +267,14 @@ export interface PostponeCountsToday {
   standToSitTransition: number;
   shortBreak: number;
   longBreak: number;
+  megaBreak: number;
 }
 
 // Per-break-type skip counters (active breaks only)
 export interface BreakSkipCountsToday {
   shortBreak: number;
   longBreak: number;
+  megaBreak: number;
 }
 
 /**
@@ -308,10 +333,12 @@ export interface SessionState {
   // Break tracking based on cumulative work time
   lastShortBreakAtWorkTimeMs: number;
   lastLongBreakAtWorkTimeMs: number;
+  lastMegaBreakAtWorkTimeMs: number;
   
   // Break counts for today
   shortBreakCountToday: number;
   longBreakCountToday: number;
+  megaBreakCountToday: number;
   breakCountResetDate: string; // YYYY-MM-DD format
   
   // Interrupted phase tracking (for short break resume)
@@ -366,6 +393,11 @@ export interface SessionState {
   focusSessionEndsAt: number | null; // Unix ms when session ends; null = not active
 }
 
+export interface UndoStatus {
+  label: string;
+  expiresAt: number;
+}
+
 export interface DeferredTransitionState {
   sourcePhase: 'sit' | 'stand';
   transitionPhase: 'sit-to-stand-transition' | 'stand-to-sit-transition';
@@ -418,10 +450,24 @@ export type ActivityLogEventType =
   | 'flow_shuffled'
   | 'flow_reversed'
   | 'flow_order_applied'
+  | 'action_undone'
   | 'focus_lock_started'
   | 'focus_lock_ended'
   | 'rest_block_started'
-  | 'rest_block_ended';
+  | 'rest_block_ended'
+  | 'discipline_started'
+  | 'discipline_ended'
+  | 'interruption_started'
+  | 'interruption_ended';
+
+export interface ImportantInterruption {
+  reason: 'Interview' | 'Important Call' | 'Timed Assignment' | 'Calendar event';
+  startedAt: number;
+  endsAt: number;
+  source?: 'calendar-or-planned';
+  pausedByAccess?: boolean;
+  pausedScheduleId?: string | null;
+}
 
 export interface ActivityLogEntry {
   id: string;
@@ -459,6 +505,23 @@ export interface FocusLockdownState {
 export const OFFICE_FOCUS_LABELS = ['Deep Work', 'Meeting', 'Client Call', 'Research'] as const;
 export type OfficeFocusLabel = typeof OFFICE_FOCUS_LABELS[number] | string;
 
+// Independent time away from the computer; weekdays/dates refer to the start day.
+export interface DisciplineSession {
+  id: string;
+  name: string;
+  startTime: string;
+  endTime: string;
+  daysOfWeek: number[]; // 0=Sun … 6=Sat; empty means every day
+  dates?: string[]; // Specific local dates take precedence over weekdays
+  enabled: boolean;
+  mode: 'strict' | 'non-strict';
+}
+
+export interface DisciplineRuntime {
+  active: RestBlockState | null;
+  dismissed: Record<string, number>; // occurrence key -> end timestamp
+}
+
 // Rest Block - saved preset for manual rest/break blocks
 export interface RestBlockPreset {
   id: string;
@@ -469,6 +532,10 @@ export interface RestBlockPreset {
 
 // Rest Block runtime state - when a rest block is active
 export interface RestBlockState {
+  kind?: 'rest' | 'discipline';
+  occurrenceKey?: string;
+  endsAt?: number;
+  resumeTimerOnEnd?: boolean;
   isActive: boolean;
   presetId: string | null;       // ID of the preset being used (null if custom)
   name: string;                  // Name of current rest block
@@ -515,14 +582,22 @@ export interface BreakProgress {
   workTimeSinceLongBreakMs: number;      // time worked since last long break
   msUntilNextLongBreak: number;          // ms until next long break triggers
   longBreakProgress: number;             // 0-1 progress toward next long break
+  megaBreakEnabled: boolean;
+  megaBreakName: string;
+  megaBreakEveryMinutes: number;
+  megaBreakDurationMinutes: number;
+  workTimeSinceMegaBreakMs: number;
+  msUntilNextMegaBreak: number;
+  megaBreakProgress: number;
   
   // Next break info (which comes first)
-  nextBreakType: 'short-break' | 'long-break' | null;
+  nextBreakType: 'short-break' | 'long-break' | 'mega-break' | null;
   nextBreakInMs: number;                 // ms until next break (whichever is sooner)
   
   // Break counts for today
   shortBreakCountToday: number;          // number of short breaks taken today
   longBreakCountToday: number;           // number of long breaks taken today
+  megaBreakCountToday: number;
 }
 
 // Configured phase durations from active schedule
@@ -533,6 +608,7 @@ export interface ConfiguredDurations {
   standToSitTransitionSeconds: number;
   shortBreakDurationMinutes: number;
   longBreakDurationMinutes: number;
+  megaBreakDurationMinutes: number;
 }
 
 // Timer tick event sent to renderer
@@ -548,6 +624,7 @@ export interface TimerTick {
   phaseRemainingMs: number;
   phaseTotalMs: number;
   phaseOriginalDurationMs: number; // original configured duration (unmodified by extend/prepone)
+  isContinuingAfterTransition: boolean; // activity started by deferring its transition
   nextPhase: PhaseType;
   nextPhaseDurationMs: number;
   thenPhase: PhaseType;
@@ -564,6 +641,8 @@ export interface TimerTick {
   // User should reset session to apply new flow order
   isFlowStale: boolean;
   postponeCountToday: number;
+  breakPostponeCountsToday?: { shortBreak: number; longBreak: number; megaBreak: number };
+  currentBreakPostponeCountToday: number;
   maxPostponesPerDay: number;
   canPostpone: boolean;
   postponeOptions: number[];
@@ -574,8 +653,13 @@ export interface TimerTick {
   breakSkipCountToday?: number;
   maxBreakSkipsPerDay?: number;
   canSkipCurrentBreak?: boolean;
+  canSkipPendingBreak?: boolean;
+  canSkipPhase?: boolean;
+  canResetSession?: boolean;
   transitionExtensionsToday?: number;
   maxTransitionExtensionsPerDay?: number;
+  transitionExtensionEnabled?: boolean;
+  transitionExtensionOptionsMinutes?: number[];
   // Office Focus Lock state
   officeFocusLock: OfficeFocusLockState;
   // Active Focus Session context, scheduled or adhoc, if any
@@ -633,6 +717,8 @@ export const IPC_CHANNELS = {
   COMPLETE_PHASE: 'timer:completePhase',
   RESET_SESSION: 'timer:resetSession',
   RESET_TODAY_COUNTERS: 'timer:resetTodayCounters',
+  GET_UNDO_STATUS: 'timer:getUndoStatus',
+  UNDO_LAST_ACTION: 'timer:undoLastAction',
   SHUFFLE_FLOW: 'timer:shuffleFlow',
   REVERSE_FLOW: 'timer:reverseFlow',
   APPLY_FLOW_ORDER: 'timer:applyFlowOrder',
@@ -651,6 +737,16 @@ export const IPC_CHANNELS = {
   GET_OFFICE_FOCUS_LOCK_STATE: 'officeFocusLock:getState',
   
   // Rest Block controls
+  GET_DISCIPLINE_SESSIONS: 'discipline:list',
+  GET_DISMISSED_DISCIPLINE: 'discipline:dismissed',
+  START_DISMISSED_DISCIPLINE: 'discipline:startDismissed',
+  SAVE_DISCIPLINE_SESSION: 'discipline:save',
+  DELETE_DISCIPLINE_SESSION: 'discipline:delete',
+  EMERGENCY_ACCESS: 'overlay:emergencyAccess',
+  START_INTERRUPTION: 'interruption:start',
+  GET_INTERRUPTION: 'interruption:get',
+  END_INTERRUPTION: 'interruption:end',
+  NAVIGATE_TO: 'window:navigateTo',
   START_REST_BLOCK: 'restBlock:start',
   STOP_REST_BLOCK: 'restBlock:stop',
   GET_REST_BLOCK_STATE: 'restBlock:getState',
@@ -711,8 +807,9 @@ export const DEFAULT_SHORT_BREAK_CONFIG: BreakConfig = {
   durationMinutes: 5,
   strictModeEnabled: true,
   allowPostpone: true,
-  postponeOptionsMinutes: [...DEFAULT_POSTPONE_DURATION_OPTIONS],
+  postponeOptionsMinutes: [2, 5, 10, 15],
   maxPostponesPerDay: 4,
+  allowSkip: true,
   maxSkipsPerDay: 2,
 };
 
@@ -724,11 +821,26 @@ export const DEFAULT_LONG_BREAK_CONFIG: BreakConfig = {
   allowPostpone: true,
   postponeOptionsMinutes: [...DEFAULT_POSTPONE_DURATION_OPTIONS],
   maxPostponesPerDay: 2,
+  allowSkip: true,
+  maxSkipsPerDay: 1,
+};
+
+export const DEFAULT_MEGA_BREAK_CONFIG: MegaBreakConfig = {
+  enabled: false,
+  name: 'Mega Break',
+  everyMinutes: 240,
+  durationMinutes: 30,
+  strictModeEnabled: true,
+  allowPostpone: true,
+  postponeOptionsMinutes: [...DEFAULT_POSTPONE_DURATION_OPTIONS],
+  maxPostponesPerDay: 2,
+  allowSkip: false,
   maxSkipsPerDay: 1,
 };
 
 // Default values for new schedules
 export const DEFAULT_SCHEDULE: Omit<Schedule, 'id' | 'name' | 'createdAt'> = {
+  breakControlsIndependent: true,
   enabled: true,
   activeDays: ['mon', 'tue', 'wed', 'thu', 'fri'],
   startTime: '09:00',
@@ -742,6 +854,7 @@ export const DEFAULT_SCHEDULE: Omit<Schedule, 'id' | 'name' | 'createdAt'> = {
   },
   shortBreak: { ...DEFAULT_SHORT_BREAK_CONFIG },
   longBreak: { ...DEFAULT_LONG_BREAK_CONFIG },
+  megaBreak: { ...DEFAULT_MEGA_BREAK_CONFIG },
   // Legacy fields - required for ScheduleForm compatibility
   // These are synced to per-break configs on save
   sitToStandTransitionSeconds: DEFAULT_TRANSITION_CONFIG.durationSeconds,
@@ -760,6 +873,8 @@ export const DEFAULT_SCHEDULE: Omit<Schedule, 'id' | 'name' | 'createdAt'> = {
   maxPostponesPerDay: 4,
   minBreakGapMinutes: 0,
   maxTransitionExtensionsPerDay: 3,
+  strictTransitions: false,
+  transitionExtensionOptionsMinutes: [...TRANSITION_ACTIVITY_EXTENSION_OPTIONS],
 };
 
 // Initial postpone counts
@@ -768,11 +883,13 @@ export const INITIAL_POSTPONE_COUNTS: PostponeCountsToday = {
   standToSitTransition: 0,
   shortBreak: 0,
   longBreak: 0,
+  megaBreak: 0,
 };
 
 export const INITIAL_BREAK_SKIP_COUNTS: BreakSkipCountsToday = {
   shortBreak: 0,
   longBreak: 0,
+  megaBreak: 0,
 };
 
 // Initial session state
@@ -787,8 +904,10 @@ export const INITIAL_SESSION_STATE: SessionState = {
   cumulativeWorkTimeMs: 0,
   lastShortBreakAtWorkTimeMs: 0,
   lastLongBreakAtWorkTimeMs: 0,
+  lastMegaBreakAtWorkTimeMs: 0,
   shortBreakCountToday: 0,
   longBreakCountToday: 0,
+  megaBreakCountToday: 0,
   breakCountResetDate: new Date().toISOString().split('T')[0],
   interruptedPhase: null,
   interruptedPhaseRemainingMs: 0,

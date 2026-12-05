@@ -5,9 +5,10 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { TimerTick, OFFICE_FOCUS_LOCK_DURATIONS, PhaseType, ConfiguredDurations, DEFAULT_REST_BLOCK_PRESETS, Schedule, FocusSessionMode, DEFAULT_EXTEND_DURATION_OPTIONS, normalizePostponeDurationOptions } from '../../shared/types';
+import { TimerTick, UndoStatus, OFFICE_FOCUS_LOCK_DURATIONS, PhaseType, ConfiguredDurations, DEFAULT_REST_BLOCK_PRESETS, Schedule, FocusSessionMode, DEFAULT_EXTEND_DURATION_OPTIONS, normalizePostponeDurationOptions } from '../../shared/types';
 import { PHASE_DISPLAY_NAMES, PHASE_COLORS } from '../../shared/constants';
 import { formatDurationHuman, formatDuration } from '../../shared/timeUtils';
+import { isLongBreakCoveredByMega } from '../../shared/breakTiming';
 import { useVoiceCommand } from '../hooks/useVoiceCommand';
 import { VoiceIntent } from '../utils/voiceIntentParser';
 import { VoiceCommandIndicator } from '../components/VoiceCommandIndicator';
@@ -48,6 +49,8 @@ function getConfiguredDurationForPhase(phase: PhaseType, durations: ConfiguredDu
       return `${durations.shortBreakDurationMinutes} min`;
     case 'long-break':
       return `${durations.longBreakDurationMinutes} min`;
+    case 'mega-break':
+      return `${durations.megaBreakDurationMinutes} min`;
     default:
       return '';
   }
@@ -71,6 +74,28 @@ function DashboardPage({ tick }: DashboardPageProps) {
   const [showBreakOptions, setShowBreakOptions] = useState(false);
   const [breakDurationInput, setBreakDurationInput] = useState<string>('');
   const [voiceMode, setVoiceMode] = useState<'off' | 'local' | 'cloud'>('off');
+  const [undoStatus, setUndoStatus] = useState<UndoStatus | null>(null);
+
+  useEffect(() => {
+    window.rhythmDesk.getUndoStatus().then(setUndoStatus);
+  }, [tick]);
+
+  useEffect(() => {
+    if (!undoStatus) return;
+    const timeout = window.setTimeout(() => setUndoStatus(null), Math.max(0, undoStatus.expiresAt - Date.now()));
+    return () => window.clearTimeout(timeout);
+  }, [undoStatus]);
+
+  const runUndoable = async (action: () => Promise<unknown>) => {
+    await action();
+    setUndoStatus(await window.rhythmDesk.getUndoStatus());
+  };
+
+  const handleUndo = async () => {
+    const success = await window.rhythmDesk.undoLastAction();
+    setUndoStatus(null);
+    if (!success) alert('This action can no longer be undone.');
+  };
 
   // Fetch extend/prepone options from settings
   useEffect(() => {
@@ -248,14 +273,14 @@ function DashboardPage({ tick }: DashboardPageProps) {
   const handlePause = () => window.rhythmDesk.pause();
   const handleResume = () => window.rhythmDesk.resume();
   const handlePostpone = (minutes: number) => window.rhythmDesk.postpone(minutes);
-  const handleSkip = () => window.rhythmDesk.skipPhase();
-  const handleResetSession = () => window.rhythmDesk.resetSession();
-  const handleResetTodayCounters = () => window.rhythmDesk.resetTodayCounters();
-  const handleShuffleFlow = () => window.rhythmDesk.shuffleFlow();
-  const handleReverseFlow = () => window.rhythmDesk.reverseFlow();
+  const handleSkip = () => runUndoable(() => window.rhythmDesk.skipPhase());
+  const handleResetSession = () => runUndoable(() => window.rhythmDesk.resetSession());
+  const handleResetTodayCounters = () => runUndoable(() => window.rhythmDesk.resetTodayCounters());
+  const handleShuffleFlow = () => runUndoable(() => window.rhythmDesk.shuffleFlow());
+  const handleReverseFlow = () => runUndoable(() => window.rhythmDesk.reverseFlow());
   const handleTriggerPendingBreakNow = () => window.rhythmDesk.triggerPendingBreakNow();
   const handleStartNextActivity = () => window.rhythmDesk.startNextActivity();
-  const handleRestartCurrentActivity = () => window.rhythmDesk.restartCurrentActivity();
+  const handleRestartCurrentActivity = () => runUndoable(() => window.rhythmDesk.restartCurrentActivity());
   
   const handleStartOfficeFocusLock = async (minutes: number) => {
     const label = focusSessionName.trim() || 'Focus Session';
@@ -310,8 +335,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
         return 'Alright, resuming your session.';
 
       case 'skip':
-        await window.rhythmDesk.skipPhase();
-        return 'Skipping to the next phase.';
+        return await window.rhythmDesk.skipPhase() ? 'Skipped.' : 'Skipping is not available right now.';
 
       case 'startAdHocBreak': {
         const mins = intent.duration || (tick?.configuredDurations?.shortBreakDurationMinutes || 5);
@@ -335,20 +359,16 @@ function DashboardPage({ tick }: DashboardPageProps) {
       }
 
       case 'reset':
-        await window.rhythmDesk.resetSession();
-        return 'Session reset. Starting fresh.';
+        return await window.rhythmDesk.resetSession() ? 'Session reset. Starting fresh.' : 'Complete or resolve the current or pending break before resetting.';
 
       case 'restart':
-        await window.rhythmDesk.restartCurrentActivity();
-        return 'Restarting the current activity.';
+        return await window.rhythmDesk.restartCurrentActivity() ? 'Restarting the current activity.' : 'Restart is not available for this activity.';
 
       case 'shuffle':
-        await window.rhythmDesk.shuffleFlow();
-        return 'Flow shuffled. New order coming up.';
+        return (await window.rhythmDesk.shuffleFlow()).message;
 
       case 'reverse':
-        await window.rhythmDesk.reverseFlow();
-        return 'Flow reversed.';
+        return (await window.rhythmDesk.reverseFlow()).message;
 
       case 'stopBreak':
         await window.rhythmDesk.stopRestBlock();
@@ -369,6 +389,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
                       tick.currentPhase === 'stand' ? 'standing' :
                       tick.currentPhase === 'short-break' ? 'short break' :
                       tick.currentPhase === 'long-break' ? 'long break' :
+                      tick.currentPhase === 'mega-break' ? tick.currentPhaseLabel :
                       tick.currentPhase;
         if (remaining <= 1) {
           return `Less than a minute left in your ${phase} phase.`;
@@ -378,7 +399,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
 
       case 'queryStatus': {
         if (!tick) return "No active session right now.";
-        const phase = PHASE_DISPLAY_NAMES[tick.currentPhase] || tick.currentPhase;
+        const phase = tick.currentPhaseLabel || PHASE_DISPLAY_NAMES[tick.currentPhase] || tick.currentPhase;
         const remaining = Math.ceil(tick.phaseRemainingMs / 60000);
         const pauseInfo = tick.isPaused ? ' The timer is paused.' : '';
         return `Currently in ${phase} with ${remaining} minutes remaining.${pauseInfo}`;
@@ -482,6 +503,18 @@ function DashboardPage({ tick }: DashboardPageProps) {
       window.removeEventListener('keyup', handleVoiceKeyUp);
     };
   }, [startListening, stopListening, showBreakOptions]);
+
+  if (tick?.restBlock?.isActive && tick.restBlock.kind === 'discipline') {
+    const away = tick.restBlock;
+    return <div className="page"><div className="card countdown-card">
+      <h1>🌙 {away.name}</h1>
+      <p>Discipline session · {away.isStrictMode ? 'Strict' : 'Non-strict'}</p>
+      <div className="countdown-timer">{formatDuration(away.remainingMs)}</div>
+      <p>All work schedules and reminders are on hold.</p>
+      <p className="text-muted">Until {new Date(away.endsAt!).toLocaleString()}</p>
+      {!away.isStrictMode && <button className="btn btn-secondary" onClick={handleStopRestBlock}>End This Session Early</button>}
+    </div></div>;
+  }
 
   if (!tick || tick.currentPhase === 'idle') {
     // Show rest block UI even when no schedule is active
@@ -708,15 +741,18 @@ function DashboardPage({ tick }: DashboardPageProps) {
   // Use custom labels from tick (includes user-defined flow step labels)
   const phaseName = tick.currentPhaseLabel || PHASE_DISPLAY_NAMES[tick.currentPhase] || tick.currentPhase;
   const nextPhaseName = tick.nextPhaseLabel || PHASE_DISPLAY_NAMES[tick.nextPhase] || tick.nextPhase;
-  const isActiveBreakPhase = tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break';
+  const isActiveBreakPhase = tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break' || tick.currentPhase === 'mega-break';
   const breakSkipCountToday = tick.breakSkipCountToday ?? 0;
   const maxBreakSkipsPerDay = tick.maxBreakSkipsPerDay ?? 0;
   const breakSkipsLeftToday = Math.max(0, maxBreakSkipsPerDay - breakSkipCountToday);
-  const skipDisabled = tick.noSkipEnabled || (isActiveBreakPhase && tick.canSkipCurrentBreak === false);
+  const longBreakCoveredByMega = isLongBreakCoveredByMega(tick.breakProgress);
+  const skipDisabled = tick.canSkipPhase === false;
   const skipTitle = tick.noSkipEnabled
     ? 'Skip disabled for this schedule'
-    : (isActiveBreakPhase && tick.canSkipCurrentBreak === false)
-      ? `Break skip limit reached (${tick.breakSkipCountToday ?? 0}/${tick.maxBreakSkipsPerDay ?? 0})`
+    : skipDisabled
+      ? tick.isPaused && !tick.isWaitingForNextActivity && !tick.isPostponed
+        ? 'Resume before skipping'
+        : 'Skipping is unavailable for this activity or break'
       : 'Skip to next activity';
   
   const isTransitionPhase = tick.currentPhase === 'sit-to-stand-transition' || tick.currentPhase === 'stand-to-sit-transition';
@@ -727,7 +763,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
       ? 'Cannot restart - waiting for next activity'
       : (isActiveBreakPhase && tick.isStrictMode)
         ? 'Cannot restart strict-mode breaks'
-        : 'Restart current activity timer (keeps session progress)';
+        : 'Restart the current adjusted duration (keeps session progress; resumes if paused)';
 
   return (
     <div className="page" style={{ padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.75rem', height: '100%' }}>
@@ -753,7 +789,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
             )}
             {tick.isPostponed && tick.pendingBreakPhase && (
               <span className="status-badge" style={{ backgroundColor: 'rgba(251, 191, 36, 0.2)', color: '#fbbf24', fontSize: '0.875rem' }}>
-                ⏳ Pending {PHASE_DISPLAY_NAMES[tick.pendingBreakPhase]} in {formatDuration(tick.pendingBreakInMs)}
+                ⏳ Pending {tick.pendingBreakPhase === 'mega-break' ? tick.breakProgress.megaBreakName : PHASE_DISPLAY_NAMES[tick.pendingBreakPhase]} in {formatDuration(tick.pendingBreakInMs)}
               </span>
             )}
             {tick.isStrictMode && (
@@ -869,8 +905,8 @@ function DashboardPage({ tick }: DashboardPageProps) {
 
         {isActiveBreakPhase && (
           <div style={{ marginTop: '0.75rem', fontSize: '0.9rem', color: '#94a3b8' }}>
-            {tick.canSkipCurrentBreak === false
-              ? `Break skip limit reached for today (${breakSkipCountToday}/${maxBreakSkipsPerDay})`
+            {tick.isPaused && !tick.isPostponed ? 'Resume before skipping this break.' : tick.canSkipCurrentBreak === false
+              ? `Break skipping is disabled or the daily limit has been reached (${breakSkipCountToday}/${maxBreakSkipsPerDay} used)`
               : `Break skips left today: ${breakSkipsLeftToday} (${breakSkipCountToday}/${maxBreakSkipsPerDay} used)`}
           </div>
         )}
@@ -898,7 +934,8 @@ function DashboardPage({ tick }: DashboardPageProps) {
             <button 
               className="btn" 
               onClick={() => window.rhythmDesk.applyFlowOrder()}
-              title="Apply new flow order without resetting break timers"
+              disabled={tick.canResetSession === false}
+              title={tick.canResetSession === false ? 'Complete or resolve the current or pending break first' : 'Apply new flow order without resetting break timers'}
               style={{ 
                 padding: '0.5rem 1rem', 
                 backgroundColor: 'rgba(34, 197, 94, 0.15)', 
@@ -912,7 +949,8 @@ function DashboardPage({ tick }: DashboardPageProps) {
             <button 
               className="btn" 
               onClick={handleResetSession}
-              title="Full reset — new order + reset all break timers"
+              disabled={tick.canResetSession === false}
+              title={tick.canResetSession === false ? 'Complete or resolve the current or pending break first' : 'Full reset — new order + reset break progress'}
               style={{ 
                 padding: '0.5rem 1rem', 
                 backgroundColor: 'rgba(251, 146, 60, 0.2)', 
@@ -928,7 +966,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
       )}
 
       {/* Row 2: Today's Stats - Separate blocks */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.75rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '0.75rem' }}>
         <div className="card" style={{ padding: '0.75rem 1rem', marginBottom: 0, textAlign: 'center' }}>
           <div style={{ fontSize: '0.75rem', color: '#64748b', marginBottom: '0.25rem' }}>⏱️ Work Time Today</div>
           <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#3b82f6' }}>{formatDurationHuman(tick.cumulativeWorkTimeMs)}</div>
@@ -945,9 +983,16 @@ function DashboardPage({ tick }: DashboardPageProps) {
             {tick.breakProgress.longBreakCountToday ?? 0}
           </div>
         </div>
+        {tick.breakProgress.megaBreakEnabled && (
+          <div className="card" style={{ padding: '0.75rem 1rem', marginBottom: 0, textAlign: 'center' }}>
+            <div style={{ fontSize: '0.75rem', color: '#64748b', marginBottom: '0.25rem', overflowWrap: 'anywhere' }}>{tick.breakProgress.megaBreakName}</div>
+            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#14b8a6' }}>{tick.breakProgress.megaBreakCountToday}</div>
+          </div>
+        )}
         <div className="card" style={{ padding: '0.75rem 1rem', marginBottom: 0, textAlign: 'center' }}>
-          <div style={{ fontSize: '0.75rem', color: '#64748b', marginBottom: '0.25rem' }}>⏭️ Postpones</div>
-          <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#a855f7' }}>{tick.postponeCountToday} / {tick.maxPostponesPerDay}</div>
+          <div style={{ fontSize: '0.75rem', color: '#64748b', marginBottom: '0.25rem' }}>⏭️ Break postpones</div>
+          <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#a855f7' }}>{tick.postponeCountToday}</div>
+          {tick.breakPostponeCountsToday && <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Short {tick.breakPostponeCountsToday.shortBreak} · Long {tick.breakPostponeCountsToday.longBreak} · Mega {tick.breakPostponeCountsToday.megaBreak}<br />Transitions {tick.transitionExtensionsToday ?? 0}</div>}
         </div>
       </div>
 
@@ -958,7 +1003,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.75rem' }}>
             <span style={{ fontSize: '2rem', fontWeight: 700, color: phaseColor }}>{phaseName}</span>
             <span style={{ fontSize: '1rem', color: '#64748b' }}>
-              ({getConfiguredDurationForPhase(tick.currentPhase, tick.configuredDurations)})
+              ({tick.isContinuingAfterTransition ? `${formatDurationHuman(tick.phaseTotalMs)} continued · ` : tick.phaseTotalMs !== tick.phaseOriginalDurationMs ? `${formatDurationHuman(tick.phaseTotalMs)} adjusted · ` : ''}{getConfiguredDurationForPhase(tick.currentPhase, tick.configuredDurations)} configured)
             </span>
           </div>
           <div style={{ fontSize: '3rem', fontWeight: 700, color: phaseColor, fontFamily: 'monospace' }}>
@@ -1023,13 +1068,14 @@ function DashboardPage({ tick }: DashboardPageProps) {
                 <button
                   className="btn btn-secondary"
                   onClick={handleSkip}
+                  disabled={tick.canSkipPhase === false}
                   title="Skip the pending break and continue with current flow"
                 >
                   <span style={{ display: 'inline-block', filter: 'hue-rotate(280deg) saturate(1.5) brightness(1.1)' }}>⏭️</span> Skip Pending Break
                 </button>
               </>
             )}
-            <button 
+            {!tick.isPostponed && <button
               className="btn btn-secondary" 
               onClick={handleSkip}
               disabled={skipDisabled}
@@ -1037,7 +1083,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
               style={skipDisabled ? { opacity: 0.5, cursor: 'not-allowed' } : {}}
             >
               <span style={{ display: 'inline-block', filter: 'hue-rotate(280deg) saturate(1.5) brightness(1.1)' }}>⏭️</span> Skip
-            </button>
+            </button>}
             
             {/* Flow shuffle controls - only for flow-based schedules (before Reset) */}
             {tick.scheduleMode === 'flow-based' && (
@@ -1062,8 +1108,8 @@ function DashboardPage({ tick }: DashboardPageProps) {
             
             {/* Reset Controls */}
             <span style={{ color: '#64748b', margin: '0 0.25rem' }}>|</span>
-            <button className="btn btn-secondary" onClick={handleResetSession} title="Reset Session">🔄 Reset Session</button>
-            <button className="btn btn-secondary" onClick={handleResetTodayCounters} title="Reset Today's Counters">📊 Reset Counters</button>
+            <button className="btn btn-secondary" onClick={handleResetSession} disabled={tick.canResetSession === false} style={tick.canResetSession === false ? { opacity: 0.5, cursor: 'not-allowed' } : {}} title={tick.canResetSession === false ? 'Complete or resolve the current or pending break first' : 'Reset session and break progress'}>🔄 Reset Session</button>
+            <button className="btn btn-secondary" onClick={handleResetTodayCounters} title="Resets today's work, break counts, skip and postpone limits, and break progress">📊 Reset Counters &amp; Limits</button>
             
             {/* Extend buttons - inline, only for work phases */}
             {(tick.currentPhase === 'sit' || tick.currentPhase === 'stand') && (
@@ -1074,7 +1120,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
                     key={minutes}
                     className="btn btn-secondary" 
                     onClick={() => handleExtendPhase(minutes)}
-                    title={`Extend current ${tick.currentPhase} phase by ${minutes} minutes`}
+                    title={`Extend current ${tick.currentPhase} phase by ${minutes} minutes; does not use transition postponements`}
                     style={{
                       backgroundColor: 'rgba(59, 130, 246, 0.15)',
                       borderColor: 'rgba(59, 130, 246, 0.3)',
@@ -1097,7 +1143,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'nowrap' }}>
                 <span style={{ color: '#e2e8f0', fontSize: '0.85rem', fontWeight: 600 }}>Reduce:</span>
                 {preponeOptions.map((minutes) => {
-                  const canReduce = tick.phaseRemainingMs > (minutes * 60000) + 30000;
+                  const canReduce = !tick.isPaused && tick.phaseRemainingMs >= (minutes * 60000) + 30000;
                   return (
                     <button 
                       key={minutes}
@@ -1106,7 +1152,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
                       disabled={!canReduce}
                       title={canReduce 
                         ? `Reduce current ${tick.currentPhase} phase by ${minutes} minutes`
-                        : `Not enough time remaining to reduce by ${minutes} minutes`}
+                        : tick.isPaused ? 'Resume before reducing the timer' : `Not enough time remaining to reduce by ${minutes} minutes`}
                       style={{
                         backgroundColor: 'rgba(239, 68, 68, 0.15)',
                         borderColor: 'rgba(239, 68, 68, 0.3)',
@@ -1147,7 +1193,7 @@ function DashboardPage({ tick }: DashboardPageProps) {
             )}
             
             {/* Reset Duration for break phases (outside work-phase block) */}
-            {(tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break') &&
+            {(tick.currentPhase === 'short-break' || tick.currentPhase === 'long-break' || tick.currentPhase === 'mega-break') &&
               tick.phaseTotalMs !== tick.phaseOriginalDurationMs && (
               <button 
                 className="btn btn-secondary" 
@@ -1181,6 +1227,15 @@ function DashboardPage({ tick }: DashboardPageProps) {
             )}
           </div>
         </div>
+        {undoStatus && (
+          <div role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.75rem', color: '#94a3b8', fontSize: '0.85rem' }}>
+            <span>{undoStatus.label} applied</span>
+            <button className="btn btn-secondary" onClick={handleUndo} title={`Undo ${undoStatus.label}`}>
+              ↶ Undo
+            </button>
+          </div>
+        )}
+        {tick.canResetSession === false && <div className="text-muted" style={{ marginTop: '0.5rem', fontSize: '0.8rem' }}>Complete or resolve the current or pending break before resetting the session or applying a new flow order.</div>}
       </div>
 
       {/* Ad-hoc Break Options - shown when B is pressed during work phase */}
@@ -1266,20 +1321,38 @@ function DashboardPage({ tick }: DashboardPageProps) {
             <div style={{ padding: '0.75rem', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '8px', backgroundColor: 'rgba(245, 158, 11, 0.05)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
                 <span style={{ fontSize: '1rem', fontWeight: 500, color: '#f59e0b' }}>
-                  🌴 Next Long Break in <strong style={{ fontSize: '1.1rem' }}>{formatDurationHuman(tick.breakProgress.msUntilNextLongBreak)}</strong>
+                  {longBreakCoveredByMega ? `🌴 Long Break covered by the upcoming ${tick.breakProgress.megaBreakName}` : <>🌴 Next Long Break in <strong style={{ fontSize: '1.1rem' }}>{formatDurationHuman(tick.breakProgress.msUntilNextLongBreak)}</strong></>}
                 </span>
                 <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
                   every {tick.breakProgress.longBreakEveryMinutes}m • {tick.breakProgress.longBreakDurationMinutes}m duration
                 </span>
               </div>
-              <div style={{ height: '8px', backgroundColor: 'rgba(245, 158, 11, 0.2)', borderRadius: '4px', overflow: 'hidden' }}>
+              {!longBreakCoveredByMega && <div style={{ height: '8px', backgroundColor: 'rgba(245, 158, 11, 0.2)', borderRadius: '4px', overflow: 'hidden' }}>
                 <div style={{ width: `${tick.breakProgress.longBreakProgress * 100}%`, height: '100%', backgroundColor: '#f59e0b' }} />
+              </div>}
+              {longBreakCoveredByMega && <div style={{ marginTop: '0.5rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                If {tick.breakProgress.megaBreakName} happens first, it resets the Long Break countdown.
+              </div>}
+            </div>
+          )}
+          {tick.breakProgress.megaBreakEnabled && (
+            <div style={{ padding: '0.75rem', border: '1px solid rgba(20, 184, 166, 0.3)', borderRadius: '8px', backgroundColor: 'rgba(20, 184, 166, 0.05)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '1rem', fontWeight: 500, color: '#14b8a6', overflowWrap: 'anywhere' }}>
+                  Next {tick.breakProgress.megaBreakName} in <strong>{formatDurationHuman(tick.breakProgress.msUntilNextMegaBreak)}</strong>
+                </span>
+                <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                  every {tick.breakProgress.megaBreakEveryMinutes}m • {tick.breakProgress.megaBreakDurationMinutes}m duration
+                </span>
+              </div>
+              <div style={{ height: '8px', backgroundColor: 'rgba(20, 184, 166, 0.2)', borderRadius: '4px', overflow: 'hidden' }}>
+                <div style={{ width: `${tick.breakProgress.megaBreakProgress * 100}%`, height: '100%', backgroundColor: '#14b8a6' }} />
               </div>
             </div>
           )}
         </div>
         
-        {!tick.breakProgress.shortBreakEnabled && !tick.breakProgress.longBreakEnabled && (
+        {!tick.breakProgress.shortBreakEnabled && !tick.breakProgress.longBreakEnabled && !tick.breakProgress.megaBreakEnabled && (
           <span style={{ fontSize: '0.95rem', color: '#64748b' }}>No breaks configured for this schedule</span>
         )}
       </div>
@@ -1471,6 +1544,18 @@ function DashboardPage({ tick }: DashboardPageProps) {
               <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#f97316' }}>{tick.breakProgress.longBreakEveryMinutes}m</div>
             </div>
           </div>
+          {tick.breakProgress.megaBreakEnabled && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem' }}>
+              <div style={{ padding: '0.5rem', backgroundColor: 'rgba(20, 184, 166, 0.1)', borderRadius: '6px', textAlign: 'center', overflowWrap: 'anywhere' }}>
+                <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>{tick.breakProgress.megaBreakName}</div>
+                <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#14b8a6' }}>{tick.configuredDurations.megaBreakDurationMinutes}m</div>
+              </div>
+              <div style={{ padding: '0.5rem', backgroundColor: 'rgba(20, 184, 166, 0.08)', borderRadius: '6px', textAlign: 'center' }}>
+                <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Every</div>
+                <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#14b8a6' }}>{tick.breakProgress.megaBreakEveryMinutes}m</div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
       

@@ -1,0 +1,74 @@
+RhythmDesk regression report — 29 November 2026 (Asia/Kolkata)
+
+Result: all executed automated checks passed. This is not a claim that every
+possible desktop/hardware issue has been eliminated.
+
+Changes verified
+- Mega Break postponement includes 2 minutes, including existing saved options
+  and Semi-Strict Focus behavior.
+- Transition activity deferral offers 2 minutes and replays the correct
+  transition afterwards in both rule-based and flow-based schedules.
+- Independent recurring Discipline sessions: Strict / Non-strict, weekdays,
+  specific dates, overnight windows, activity name/date/clock/countdown overlay.
+- Work schedules, pending breaks, focus sessions and reminders cannot run or
+  mutate the timer during discipline time. A pre-existing manual pause survives.
+- Original end timestamps and occurrence-only early dismissal survive restart.
+
+Regression fixes
+- Modern config files with no work schedules are no longer misidentified as
+  legacy files and renamed away.
+- The shutdown handler now honors strict discipline/focus before cleanup starts;
+  a later before-quit veto cannot otherwise stop an already-started shutdown.
+- Resume timestamps and state are persisted before acknowledging discipline
+  completion, preventing a restart from leaving a completed session paused.
+- A stale focus-menu action cannot start focus mode during discipline time.
+- Rest expiry logs and cleanup run once rather than twice.
+- Discipline overlays do not show stale focus-session labels.
+- Clock rollback keeps countdown/progress bounded.
+- Focus countdowns reach zero instead of wrapping to 24 hours at expiry.
+- Invalid/unsupported postpone values and non-finite/non-positive timer durations
+  are rejected before they can corrupt timer state.
+- Existing system emergency-recovery shortcuts remain available.
+
+Executed checks
+1. npm run test:regression — PASS (exit 0)
+   - TypeScript checks, ESLint, main build and renderer production build.
+   - 26/26 existing session harness scenarios.
+   - Real Electron break collision, postponed-duration, restart and undo tests.
+   - Discipline timing/validation/overlap and runtime-isolation tests.
+   - Four-hour countdown simulated at one-second intervals (14,400 ticks).
+   - Overnight start-day/date attribution, exact end boundaries, DST spring and
+     autumn, disabled sessions, early dismissal, expired recovery and clock jumps.
+   - Six fresh Electron processes sharing an isolated profile: strict recovery,
+     recovery after expiry, non-strict dismissal and the next weekly occurrence.
+   - Full application wiring: IPC controls, Strict/Semi-Strict Focus, priority,
+     quit enforcement, overlay reload and recreation, manual rest modes, normal
+     resume, preserved manual pause, no-schedule operation and emergency release.
+   - All six UI routes rendered; no renderer console errors.
+2. Additional real-engine 2-minute regression — PASS
+   - Mega Break postpone(2), both rule-based transition directions, and exact
+     flow transition-index restoration after 120 one-second ticks.
+3. git diff --check — PASS.
+4. Linux directory packaging with the installed Electron runtime — PASS.
+5. Packaged executable startup in Xvfb with a temporary user profile — PASS:
+   main renderer, timer, tray creation and bundled sound resource location.
+6. Visual inspection of the actual Electron Discipline form and blocking overlay.
+7. RhythmDesk 2.0.13 Debian package build and upgrade from 2.0.12 — PASS.
+   Installed package version and app archive verified; installed app archive hash
+   matches the build. Graceful restart with the existing profile succeeded;
+   main renderer loaded and timer engine started without uncaught startup errors.
+
+Repeatable commands
+- npm run test:regression
+- npm run test:discipline
+Electron integration tests need xvfb-run on a headless Linux machine.
+All integration tests use temporary profiles; they do not change the user's app
+settings, install the app, or enable a systemd guardian.
+
+Remaining manual coverage
+- Real overnight wall-clock soak and physical suspend/resume or reboot.
+- GNOME/Wayland/KDE-specific focus/keyboard enforcement and physical tray display.
+- Multiple monitors (the existing overlay implementation targets the primary
+  display), microphone/cloud transcription, audio/notification hardware, and
+  login/systemd integration.
+- AppImage installer behavior (Debian package upgrade and startup verified).
