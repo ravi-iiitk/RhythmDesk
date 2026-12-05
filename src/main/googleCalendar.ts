@@ -15,6 +15,17 @@ const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const CALENDAR_URL = 'https://www.googleapis.com/calendar/v3';
 const SCOPES = ['openid', 'email', 'https://www.googleapis.com/auth/calendar.readonly'];
 
+async function calendarError(response: Response, operation: string): Promise<Error> {
+  try {
+    const body = await response.json() as { error?: { status?: string; errors?: { reason?: string }[]; details?: { reason?: string }[] } };
+    const reasons = [body.error?.status, ...(body.error?.errors ?? []).map(item => item.reason), ...(body.error?.details ?? []).map(item => item.reason)];
+    if (reasons.some(reason => reason === 'SERVICE_DISABLED' || reason === 'accessNotConfigured')) return new Error('Google Calendar API is disabled for this OAuth project. Enable it in Google Cloud, then select Sync now.');
+    if (reasons.some(reason => reason === 'insufficientPermissions' || reason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT')) return new Error('Google Calendar permission was not granted. Reconnect this account and allow Calendar access.');
+    if (reasons.some(reason => reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded' || reason === 'quotaExceeded')) return new Error('Google Calendar rate limit reached. Try syncing again later.');
+  } catch { /* Some server errors do not contain JSON. */ }
+  return new Error(`${operation} failed (${response.status}). Check the Calendar API and account permissions in Google Cloud.`);
+}
+
 /** All tokens and the desktop client are stored using the OS credential backend. */
 export class GoogleCalendarService {
   private vault: Vault | null = null;
@@ -146,7 +157,7 @@ export class GoogleCalendarService {
           const params = new URLSearchParams({ maxResults: '250', showHidden: 'false' });
           if (pageToken) params.set('pageToken', pageToken);
           const response = await fetch(`${CALENDAR_URL}/users/me/calendarList?${params}`, { headers: { Authorization: `Bearer ${token.access_token}` }, signal: AbortSignal.timeout(15000) });
-          if (!response.ok) throw new Error(`Calendar list failed (${response.status}).`);
+          if (!response.ok) throw await calendarError(response, 'Calendar list');
           const result = await response.json() as { items?: { id?: string; selected?: boolean; primary?: boolean }[]; nextPageToken?: string };
           calendars.push(...(result.items ?? []).filter(calendar => calendar.id && (calendar.primary || calendar.selected)).map(calendar => calendar.id!));
           pageToken = result.nextPageToken;
@@ -158,7 +169,7 @@ export class GoogleCalendarService {
           const params = new URLSearchParams({ timeMin: new Date(now - 86400000).toISOString(), timeMax: new Date(now + 2 * 86400000).toISOString(), singleEvents: 'true', maxResults: '2500' });
           if (pageToken) params.set('pageToken', pageToken);
           const response = await fetch(`${CALENDAR_URL}/calendars/${encodeURIComponent(calendarId)}/events?${params}`, { headers: { Authorization: `Bearer ${token.access_token}` }, signal: AbortSignal.timeout(15000) });
-          if (!response.ok) throw new Error(`Calendar sync failed (${response.status}).`);
+          if (!response.ok) throw await calendarError(response, 'Calendar sync');
           const result = await response.json() as { items?: CalendarAccessEvent[]; nextPageToken?: string };
           events.push(...(result.items ?? []).filter(event => event.id).map(event => ({ ...event, id: `${account.email}:${calendarId}:${event.id}` })));
           pageToken = result.nextPageToken;

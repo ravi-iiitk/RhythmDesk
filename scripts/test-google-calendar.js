@@ -10,6 +10,7 @@ const clientFile = path.join(directory, 'client.json');
 fs.writeFileSync(clientFile, JSON.stringify({ installed: { client_id: 'example.apps.googleusercontent.com', client_secret: 'test-secret' } }));
 let identity = 'first@example.test';
 let encryptionAvailable = true;
+let calendarFailure = null;
 let deferBrowser = false;
 let releaseBrowser;
 const originalLoad = Module._load;
@@ -44,7 +45,9 @@ global.fetch = async (url, options) => {
     return { ok: true, json: async () => ({ access_token: 'access', refresh_token: `refresh-${identity}` }) };
   }
   if (address.includes('openidconnect.googleapis.com')) return { ok: true, json: async () => ({ email: identity, email_verified: true }) };
-  if (address.includes('/calendar/v3/users/me/calendarList')) return { ok: true, json: async () => ({ items: [{ id: 'primary', primary: true }] }) };
+  if (address.includes('/calendar/v3/users/me/calendarList')) return calendarFailure
+    ? { ok: false, status: 403, json: async () => ({ error: { details: [{ reason: calendarFailure }] } }) }
+    : { ok: true, json: async () => ({ items: [{ id: 'primary', primary: true }] }) };
   if (address.includes('/calendar/v3/')) return { ok: true, json: async () => ({ items: [{ id: identity, start: { dateTime: '2026-12-07T09:00:00Z' }, end: { dateTime: '2026-12-07T10:00:00Z' } }] }) };
   throw new Error('Unexpected network request');
 };
@@ -72,6 +75,12 @@ global.fetch = async (url, options) => {
   releaseBrowser();
   await pendingConnection;
   deferBrowser = false;
+  calendarFailure = 'SERVICE_DISABLED';
+  await recovered.refresh();
+  assert.match(recovered.status().accounts[0].error, /Calendar API is disabled/);
+  calendarFailure = null;
+  await recovered.refresh();
+  assert.equal(recovered.status().accounts[0].error, null);
   await recovered.disconnect('first@example.test');
   assert.equal(recovered.status().accounts.length, 1);
   encryptionAvailable = false;
