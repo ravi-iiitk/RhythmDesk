@@ -27,6 +27,11 @@ class ScheduleReconciliationTest {
         assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(listOf(schedule("work")), run, true, now, zone))
         assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(emptyList(), run, false, now, zone))
     }
+    @Test fun defaultPreviewYieldsToAnActiveScheduledRunButIsNotStoppedWithoutOne() {
+        val preview = CurrentRun("preview", RunOrigin.MANUAL, defaultPreview = true)
+        assertEquals(ScheduleTransition.Start("laptop:work"), ScheduleReconciliation.decide(listOf(schedule("laptop:work")), preview, true, now, zone, DeviceMode.BOTH))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(emptyList(), preview, true, now, zone, DeviceMode.BOTH))
+    }
     @Test fun ruleBasedSchedulesAreNotStartedByFlowOnlyEngine() {
         assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(listOf(schedule("work").copy(mode = ScheduleMode.RULE_BASED)), null, true, now, zone))
         val higher = schedule("rule", 10).copy(mode = ScheduleMode.RULE_BASED)

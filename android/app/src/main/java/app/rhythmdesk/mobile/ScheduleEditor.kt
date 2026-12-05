@@ -25,7 +25,7 @@ fun ScheduleEditor(store: ScheduleStore, allowPhoneStart: Boolean, onChanged: ()
     fun refresh() { schedules = store.load(); onChanged() }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Create a routine for sitting, standing and breaks.", style = MaterialTheme.typography.bodyMedium, color = SoftText)
-        LaptopSchedulesPanel(androidx.compose.ui.platform.LocalContext.current, onChanged)
+        LaptopSchedulesPanel(androidx.compose.ui.platform.LocalContext.current, onChanged, allowPhoneStart, onPreview)
         Text("Phone schedules", style = MaterialTheme.typography.titleMedium)
         Button(onClick = { editing = null; showEditor = true }) { Text("Add schedule") }
         if (schedules.isEmpty()) Surface(color = Panel, shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) { Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { Text("No schedules yet", style = MaterialTheme.typography.titleMedium); Text("Add a schedule to plan your work and movement.", color = SoftText, style = MaterialTheme.typography.bodyMedium) } }

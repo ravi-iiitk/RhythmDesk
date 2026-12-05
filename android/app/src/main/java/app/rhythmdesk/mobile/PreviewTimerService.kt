@@ -57,7 +57,7 @@ class PreviewTimerService : Service() {
                 val focus = ScheduledFocusWindows.active(LaptopConfiguration(this@PreviewTimerService).load(), updated.schedule.id, now, ZoneId.systemDefault(), DisciplineRuntimeStore(this@PreviewTimerService).dismissed(now))
                 if (focus != null) try { startForegroundService(Intent(this@PreviewTimerService, FocusProtectionService::class.java)) } catch (_: RuntimeException) { }
             }
-            if (original.origin == RunOrigin.SCHEDULED && reconciliationProtected(original, optedIn) && !reconciliationProtected(updated, optedIn)) {
+            if ((original.origin == RunOrigin.SCHEDULED || isDefaultPreview(original)) && reconciliationProtected(original, optedIn) && !reconciliationProtected(updated, optedIn)) {
                 startService(Intent(this@PreviewTimerService, PreviewTimerService::class.java).setAction(RECONCILE))
             }
             if (updated.periodic.active != original.periodic.active || updated.index != original.index) runCatching {
@@ -156,7 +156,7 @@ class PreviewTimerService : Service() {
         if (action == RECONCILE && current?.manualRest == null && (current == null || !reconciliationProtected(current, protectionEnabled))) {
             val schedules = LaptopConfiguration(this).timerSchedules(ScheduleStore(this).load())
             val wake = ScheduleWake(this)
-            val existing = current?.let { CurrentRun(it.schedule.id, it.origin) }
+            val existing = current?.let { CurrentRun(it.schedule.id, it.origin, isDefaultPreview(it)) }
             when (val transition = ScheduleReconciliation.decide(schedules, existing, wake.enabled() && wake.canSchedule(), now, zone, DeviceModeStore(this).load())) {
                 is ScheduleTransition.Start -> current = schedules.firstOrNull { it.id == transition.scheduleId }?.let { store.start(it, now, zone).copy(origin = RunOrigin.SCHEDULED) }
                 ScheduleTransition.Stop -> { store.save(null); current = null }
@@ -164,8 +164,8 @@ class PreviewTimerService : Service() {
             }
         } else if (action == START_FLOW) {
             val id = intent.getStringExtra(SCHEDULE_ID)
-            val schedule = if (DeviceModeStore(this).load().phoneEnabled) ScheduleStore(this).load().firstOrNull { it.id == id && it.mode == ScheduleMode.FLOW_BASED } else null
-            if (schedule != null && current?.manualRest == null && (current == null || !PhoneProtectionPolicy.protected(PhoneSessionCoordinator.advance(current, now, zone), protectionEnabled))) current = store.start(schedule, now, zone)
+            val schedule = if (DeviceModeStore(this).load().phoneEnabled) LaptopConfiguration(this).timerSchedules(ScheduleStore(this).load()).firstOrNull { it.id == id && it.steps.isNotEmpty() } else null
+            if (schedule != null && current?.manualRest == null && (current == null || !reconciliationProtected(PhoneSessionCoordinator.advance(current, now, zone), protectionEnabled))) current = store.start(schedule, now, zone)
         } else if (action == START && current == null) {
             if (DeviceModeStore(this).load().phoneEnabled) current = store.start(defaultSchedule("Preview flow", LocalTime.of(9, 0), LocalTime.of(17, 0), (0..6).toSet()), now, zone)
         }

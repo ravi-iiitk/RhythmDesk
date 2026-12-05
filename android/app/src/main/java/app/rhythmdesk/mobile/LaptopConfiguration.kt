@@ -70,13 +70,14 @@ object LaptopConfigurationValidator {
 }
 
 @androidx.compose.runtime.Composable
-fun LaptopSchedulesPanel(context: Context, onSynced: () -> Unit) {
+fun LaptopSchedulesPanel(context: Context, onSynced: () -> Unit, allowPhoneStart: Boolean, onStart: (String) -> Unit) {
     val store = androidx.compose.runtime.remember { LaptopConfiguration(context) }
     val vault = androidx.compose.runtime.remember { PairingVault(context) }
     var snapshot by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(store.load()) }
     var updatedAt by androidx.compose.runtime.remember { androidx.compose.runtime.mutableLongStateOf(store.lastSync()) }
     var error by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
     var loading by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var startSchedule by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<ScheduleDefinition?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val paired = androidx.compose.runtime.remember { runCatching { vault.load() != null }.getOrDefault(false) }
     fun refresh() {
@@ -98,7 +99,7 @@ fun LaptopSchedulesPanel(context: Context, onSynced: () -> Unit) {
         androidx.compose.material3.Surface(color = PanelRaised, shape = androidx.compose.material3.MaterialTheme.shapes.large, modifier = androidx.compose.ui.Modifier.fillMaxWidth()) {
             androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.padding(16.dp), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                 androidx.compose.material3.Text("Laptop schedules", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
-                androidx.compose.material3.Text("Laptop-owned schedules stay read-only here. Supported flows can run on the phone independently; phone schedules stay separate.", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                androidx.compose.material3.Text("Laptop schedules run on the phone's own timer. Enable automatic starts below to follow their scheduled days and times, or start one now.", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 if (updatedAt > 0) androidx.compose.material3.Text("Last synced: ${java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(updatedAt))}", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 androidx.compose.material3.Text("Checks for changes every five minutes while this screen is open.", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 androidx.compose.material3.OutlinedButton(enabled = paired && !loading, onClick = { refresh() }) { androidx.compose.material3.Text(if (loading) "Syncing…" else "Sync from laptop") }
@@ -112,9 +113,15 @@ fun LaptopSchedulesPanel(context: Context, onSynced: () -> Unit) {
                     val strictAvailable = context.getSharedPreferences("phone_protection", Context.MODE_PRIVATE).getBoolean("strict_breaks", false) && android.provider.Settings.canDrawOverlays(context)
                     val mapped = ScheduleCatalog.mapLaptop(entry, strictAvailable)
                     androidx.compose.material3.Text(mapped.reason ?: "Ready for the phone timer · subject to device mode and automatic starts", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                    mapped.schedule?.let { schedule ->
+                        androidx.compose.material3.TextButton(enabled = allowPhoneStart, onClick = { startSchedule = schedule }) { androidx.compose.material3.Text("Start on phone now") }
+                    }
                 }
                 error?.let { androidx.compose.material3.Text(it, color = androidx.compose.material3.MaterialTheme.colorScheme.error, style = androidx.compose.material3.MaterialTheme.typography.bodySmall) }
             }
         }
+    }
+    startSchedule?.let { schedule ->
+        androidx.compose.material3.AlertDialog(onDismissRequest = { startSchedule = null }, title = { androidx.compose.material3.Text("Start ${schedule.name} on phone?") }, text = { androidx.compose.material3.Text("Starts its own phone timer now, including its configured break rules. This does not control the laptop. An active protected break, transition or Focus session cannot be replaced.") }, confirmButton = { androidx.compose.material3.TextButton(onClick = { startSchedule = null; onStart(schedule.id) }) { androidx.compose.material3.Text("Start on phone") } }, dismissButton = { androidx.compose.material3.TextButton(onClick = { startSchedule = null }) { androidx.compose.material3.Text("Cancel") } })
     }
 }

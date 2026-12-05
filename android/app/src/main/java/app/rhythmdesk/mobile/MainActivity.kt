@@ -89,7 +89,7 @@ class MainActivity : ComponentActivity() {
                                 Text("Device mode", style = MaterialTheme.typography.headlineMedium)
                                 Text("Choose where RhythmDesk runs. An existing phone timer keeps running if you change modes.", style = MaterialTheme.typography.bodyMedium, color = SoftText)
                                 DeviceMode.entries.forEach { option ->
-                                    Surface(onClick = { modeStore.save(option); mode = option; wake.refresh() }, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = if (mode == option) PanelRaised else Panel, border = androidx.compose.foundation.BorderStroke(1.dp, if (mode == option) Mint else Outline)) {
+                                    Surface(onClick = { modeStore.save(option); mode = option; wake.refresh(); if (wake.enabled() && wake.canSchedule()) command(PreviewTimerService.RECONCILE) }, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = if (mode == option) PanelRaised else Panel, border = androidx.compose.foundation.BorderStroke(1.dp, if (mode == option) Mint else Outline)) {
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                                         RadioButton(selected = mode == option, onClick = null)
                                         Column(Modifier.padding(vertical = 12.dp)) {
@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
                                 Text("During timed busy events and planned commitments, the blocking screen is hidden while the posture timer keeps running. Android may allow system navigation and calls. Not yet tested on a phone.", style = MaterialTheme.typography.bodySmall)
                                 Button(enabled = mode.phoneEnabled || strictBreakOverlay, onClick = {
                                     if (!strictBreakOverlay && !Settings.canDrawOverlays(this@MainActivity)) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                                    else { strictBreakOverlay = !strictBreakOverlay; getSharedPreferences("phone_protection", MODE_PRIVATE).edit().putBoolean("strict_breaks", strictBreakOverlay).apply() }
+                                    else { strictBreakOverlay = !strictBreakOverlay; getSharedPreferences("phone_protection", MODE_PRIVATE).edit().putBoolean("strict_breaks", strictBreakOverlay).apply(); wake.refresh(); if (wake.enabled() && wake.canSchedule()) command(PreviewTimerService.RECONCILE) }
                                 }) { Text(if (strictBreakOverlay) "Disable strict overlays" else if (!Settings.canDrawOverlays(this@MainActivity)) "Allow strict overlays" else "Enable strict overlays") }
                             }
                             "Discipline" -> Column(Modifier.weight(1f)) {
@@ -148,8 +148,8 @@ class MainActivity : ComponentActivity() {
                                 ScheduleEditor(ScheduleStore(this@MainActivity), mode.phoneEnabled, onChanged = { wake.refresh(); if (wake.enabled() && wake.canSchedule()) command(PreviewTimerService.RECONCILE) }, automaticSettings = {
                                 Surface(color = Panel, shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) {
                                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Automatic starts · experimental", style = MaterialTheme.typography.titleMedium)
-                                Text(if (!wake.canSchedule()) "Exact-alarm access is needed for scheduled starts. Tap the button to open Android settings, then return and enable it." else if (wakeEnabled) "Automatic preview is enabled. Strict break overlays can be enabled in Mode." else "Disabled. Enable this to start saved flows at their scheduled times.", style = MaterialTheme.typography.bodySmall)
+                                Text("Automatic schedule starts", style = MaterialTheme.typography.titleMedium)
+                                Text(if (!wake.canSchedule()) "Allow exact alarms in Android settings, then return and enable automatic starts." else if (wakeEnabled) "Enabled. Eligible phone and laptop schedules start at their configured times. Strict schedules also need strict overlays enabled in Device mode." else "Enable to run eligible phone and laptop schedules at their configured times.", style = MaterialTheme.typography.bodySmall)
                                 Row {
                                     Button(enabled = mode.phoneEnabled || wakeEnabled, onClick = {
                                         if (!wakeEnabled && !wake.canSchedule() && Build.VERSION.SDK_INT >= 31) {
@@ -157,7 +157,7 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             wake.setEnabled(!wakeEnabled); wakeEnabled = wake.enabled(); command(PreviewTimerService.RECONCILE)
                                         }
-                                    }) { Text(if (wakeEnabled) "Disable automatic preview" else if (!wake.canSchedule()) "Allow alarms" else "Enable automatic preview") }
+                                    }) { Text(if (wakeEnabled) "Disable automatic starts" else if (!wake.canSchedule()) "Allow alarms" else "Enable automatic starts") }
                                 }
                                 }
                                 }
