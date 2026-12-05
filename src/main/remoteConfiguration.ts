@@ -1,7 +1,12 @@
-import { GeneralSettings, Schedule } from '../shared/types';
+import { DEFAULT_GENERAL_SETTINGS, GeneralSettings, Schedule } from '../shared/types';
 
 /** Only schedule data and shared duration controls leave the laptop. */
 export function remoteConfiguration(schedules: Schedule[], settings: GeneralSettings): unknown {
+  const durationOptions = (value: unknown, fallback: number[]): number[] => {
+    if (!Array.isArray(value)) return [...fallback];
+    const valid = [...new Set(value.filter((item): item is number => Number.isSafeInteger(item) && item >= 1 && item <= 60))];
+    return valid.length ? valid : [...fallback];
+  };
   return {
     version: 1,
     schedules: schedules.map(schedule => ({
@@ -22,6 +27,9 @@ export function remoteConfiguration(schedules: Schedule[], settings: GeneralSett
       shortBreakDurationMinutes: schedule.shortBreakDurationMinutes, longBreakEnabled: schedule.longBreakEnabled,
       longBreakEveryMinutes: schedule.longBreakEveryMinutes, longBreakDurationMinutes: schedule.longBreakDurationMinutes,
     })),
-    settings: { extendOptions: settings.extendOptions, preponeOptions: settings.preponeOptions },
+    settings: {
+      extendOptions: durationOptions(settings.extendOptions, DEFAULT_GENERAL_SETTINGS.extendOptions),
+      preponeOptions: durationOptions(settings.preponeOptions, DEFAULT_GENERAL_SETTINGS.preponeOptions),
+    },
   };
 }

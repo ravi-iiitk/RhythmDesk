@@ -4,4 +4,10 @@ const result = remoteConfiguration([{ id: 'work', name: 'Work', enabled: true, a
 assert.equal(result.schedules[0].name, 'Work');
 assert.deepEqual(result.settings, { extendOptions: [2, 5], preponeOptions: [1] });
 assert.equal(JSON.stringify(result).includes('secret'), false);
+const legacy = remoteConfiguration([], { extendOptions: [2, 5] });
+assert.deepEqual(legacy.settings.extendOptions, [2, 5]);
+assert.deepEqual(legacy.settings.preponeOptions, [1, 2, 5]);
+const invalid = remoteConfiguration([], { extendOptions: [], preponeOptions: [0, 61, '5'] });
+assert.ok(invalid.settings.extendOptions.length > 0);
+assert.deepEqual(invalid.settings.preponeOptions, [1, 2, 5]);
 console.log('Remote configuration excludes unrelated settings and schedule fields.');
