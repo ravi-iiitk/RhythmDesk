@@ -175,11 +175,13 @@ function SettingsPage() {
       <div className="card">
         <div className="card-header"><span className="card-title">Google Calendar</span></div>
         <p className="text-muted">Connect Google accounts to read timed busy events from their visible calendars. The app checks for changes about once a minute.</p>
+        <p className="text-muted">{calendarStatus.configured ? 'OAuth client saved securely on this computer. You can connect more accounts without selecting the JSON again.' : 'Choose your Desktop OAuth client JSON once. RhythmDesk saves it securely on this computer.'}</p>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <button className="btn btn-secondary" disabled={calendarBusy} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarChooseClient())}>{calendarStatus.configured ? 'Change OAuth client' : 'Choose OAuth client JSON'}</button>
           <button className="btn btn-primary" disabled={calendarBusy || !calendarStatus.configured} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarConnect())}>Connect Google account</button>
           <button className="btn btn-secondary" disabled={calendarBusy || !calendarStatus.accounts.length} onClick={() => void calendarAction(() => window.rhythmDesk.googleCalendarRefresh())}>Sync now</button>
         </div>
+        {calendarBusy && <p className="text-muted">If signing in, finish the Google consent screen in your browser within 15 minutes. If a previous sign-in expired, start again from Connect Google account.</p>}
         {calendarStatus.accounts.map(account => <div key={account.email} style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginTop: '0.75rem', flexWrap: 'wrap' }}>
           <span>{account.email}</span>
           <span className="text-muted">{account.error ? `Sync error: ${account.error}` : account.lastSyncedAt ? `Synced ${new Date(account.lastSyncedAt).toLocaleString()}` : 'Not synced yet'}</span>

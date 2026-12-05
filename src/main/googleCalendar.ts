@@ -20,6 +20,7 @@ export class GoogleCalendarService {
   private vault: Vault | null = null;
   private accounts = new Map<string, { events: CalendarAccessEvent[]; error: string | null; lastSyncedAt: number | null }>();
   private syncing: Promise<void> | null = null;
+  private connecting = false;
 
   private get vaultPath(): string { return path.join(app.getPath('userData'), 'google-calendar-vault'); }
 
@@ -64,6 +65,8 @@ export class GoogleCalendarService {
   async connect(): Promise<void> {
     if (!this.vault) throw new Error('Choose a Desktop OAuth client first.');
     if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) throw new Error('System credential storage is unavailable.');
+    if (this.connecting) throw new Error('Google sign-in is already in progress. Complete it in your browser.');
+    this.connecting = true;
     const client = this.vault.client;
     const verifier = randomBytes(48).toString('base64url');
     const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -80,7 +83,7 @@ export class GoogleCalendarService {
         if (code) resolve(code); else reject(new Error('Google authorization was cancelled.'));
       });
       server.on('error', reject);
-      timeout = setTimeout(() => reject(new Error('Google sign-in timed out.')), 180000);
+      timeout = setTimeout(() => reject(new Error('Google sign-in expired. Return to Settings and connect again.')), 15 * 60 * 1000);
     });
     // A bind failure can reject before the authorization promise is awaited.
     void codePromise.catch(() => {});
@@ -109,6 +112,7 @@ export class GoogleCalendarService {
     } finally {
       if (timeout) clearTimeout(timeout);
       (server as Server | null)?.close();
+      this.connecting = false;
     }
   }
 

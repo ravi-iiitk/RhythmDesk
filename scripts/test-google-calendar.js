@@ -10,6 +10,8 @@ const clientFile = path.join(directory, 'client.json');
 fs.writeFileSync(clientFile, JSON.stringify({ installed: { client_id: 'example.apps.googleusercontent.com', client_secret: 'test-secret' } }));
 let identity = 'first@example.test';
 let encryptionAvailable = true;
+let deferBrowser = false;
+let releaseBrowser;
 const originalLoad = Module._load;
 const realFetch = global.fetch;
 Module._load = function (request, parent, isMain) {
@@ -22,6 +24,7 @@ Module._load = function (request, parent, isMain) {
       decryptString: data => Buffer.from([...data].map(byte => byte ^ 0x5a)).toString(),
     },
     shell: { openExternal: async raw => {
+      if (deferBrowser) await new Promise(resolve => { releaseBrowser = resolve; });
       const url = new URL(raw);
       assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
       const callback = new URL(url.searchParams.get('redirect_uri'));
@@ -60,7 +63,15 @@ global.fetch = async (url, options) => {
   assert.equal(vaultBytes.includes(Buffer.from('test-secret')), false, 'Client secret is not stored in plaintext');
   const recovered = new GoogleCalendarService();
   await recovered.load();
+  assert.equal(recovered.status().configured, true, 'Client remains configured after restart without choosing JSON again');
   assert.equal(recovered.status().accounts.length, 2);
+  deferBrowser = true;
+  const pendingConnection = recovered.connect();
+  while (!releaseBrowser) await new Promise(resolve => setTimeout(resolve, 1));
+  await assert.rejects(() => recovered.connect(), /already in progress/);
+  releaseBrowser();
+  await pendingConnection;
+  deferBrowser = false;
   await recovered.disconnect('first@example.test');
   assert.equal(recovered.status().accounts.length, 1);
   encryptionAvailable = false;
