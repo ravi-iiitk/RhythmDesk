@@ -48,7 +48,7 @@ export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resol
   const timerEngine = getTimerEngine();
   const challenges = new Map<number, { questions: EmergencyMathQuestion[]; index: number; expiresAt: number }>();
   const remoteHost = new RemoteHost(app.getPath('userData'), remoteTimerActions(timerEngine, () => getRestBlockService().isDisciplineActive(), { pause: () => pauseTimer(), resume: () => resumeTimer() }, () => importantInterruption.get()?.endsAt ?? null, () => {
-    return remoteConfiguration(configService.getSchedules(), configService.getGeneralSettings());
+    return remoteConfiguration(configService.getSchedules(), configService.getGeneralSettings(), configStore.getDisciplineSessions());
   }, () => {
     const rest = getRestBlockService().getState();
     return rest.isActive && rest.kind === 'discipline' && rest.endsAt ? { name: rest.name, endsAt: rest.endsAt } : null;

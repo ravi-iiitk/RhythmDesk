@@ -16,6 +16,7 @@ object PhoneFlowStateCodec {
         .put("index", state.index).put("remainingMs", state.remainingMs)
         .put("deadlineMs", state.deadlineMs ?: JSONObject.NULL)
         .put("waitingForNext", state.waitingForNext)
+        .put("postponedPostureIndex", state.postponedPostureIndex ?: JSONObject.NULL)
         .put("usageDay", state.usageDay.toString()).put("shortSkips", state.shortSkips).put("origin", state.origin.name)
         .put("lastAccountingAt", state.lastAccountingAt ?: JSONObject.NULL).put("resumeAfterBreak", state.resumeAfterBreak)
         .put("holdSince", state.holdSince ?: JSONObject.NULL).put("holdOwners", org.json.JSONArray(state.holdOwners.sorted()))
@@ -49,7 +50,7 @@ object PhoneFlowStateCodec {
             if (!json.has("lastAccountingAt") || json.isNull("lastAccountingAt")) null else json.getLong("lastAccountingAt"), json.optBoolean("resumeAfterBreak", false),
             if (!json.has("holdSince") || json.isNull("holdSince")) null else json.getLong("holdSince"), owners, json.optInt("shortPostpones", 0),
             json.optJSONObject("pendingShort")?.let { PendingShortBreak(it.getInt("index"), it.getLong("until")) },
-            json.optJSONObject("shortReturn")?.let { ShortBreakReturn(it.getInt("index"), it.getLong("remaining")) }, json.optInt("transitionPostpones", 0), json.optJSONObject("manualRest")?.let { PhoneManualRest(it.getLong("end"), it.getBoolean("strict"), it.optString("name", "Rest")) }, json.optJSONObject("completedBreaks")?.let { parseCompletedBreaks(it) }, if (json.isNull("followedLaptopBreak")) null else json.getString("followedLaptopBreak"), json.optBoolean("waitingForNext", false))
+            json.optJSONObject("shortReturn")?.let { ShortBreakReturn(it.getInt("index"), it.getLong("remaining")) }, json.optInt("transitionPostpones", 0), json.optJSONObject("manualRest")?.let { PhoneManualRest(it.getLong("end"), it.getBoolean("strict"), it.optString("name", "Rest")) }, json.optJSONObject("completedBreaks")?.let { parseCompletedBreaks(it) }, if (json.isNull("followedLaptopBreak")) null else json.getString("followedLaptopBreak"), json.optBoolean("waitingForNext", false), if (!json.has("postponedPostureIndex") || json.isNull("postponedPostureIndex")) null else json.getInt("postponedPostureIndex"))
     }
 }
 

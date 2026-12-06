@@ -3,8 +3,15 @@ import path from 'path';
 import { PairedDeviceStore } from './pairedDeviceStore';
 import { PairedRemoteServer, RemoteServerHandler } from './pairedRemoteServer';
 import { PairingRegistry } from './pairingRegistry';
-import { loadOrCreateRemoteIdentity } from './remoteIdentity';
+import { loadOrCreateRemoteIdentity, RemoteIdentity } from './remoteIdentity';
 import logger from '../core/logger';
+import { RemoteDiscovery } from './remoteDiscovery';
+
+export function replacementRemoteAddress(current: string, addresses: string[]): string | null {
+  if (addresses.includes(current)) return null;
+  const unique = [...new Set(addresses)];
+  return unique.length === 1 ? unique[0] : null;
+}
 
 /** Explicitly enabled local listener. Secrets never appear in status or logs. */
 export class RemoteHost {
@@ -14,6 +21,11 @@ export class RemoteHost {
   private invitationId: string | null = null;
   private binding: { host: string; port: number; fingerprint: string } | null = null;
   private starting = false;
+  private discovery: RemoteDiscovery | null = null;
+  private identity: RemoteIdentity | null = null;
+  private monitor: NodeJS.Timeout | null = null;
+  private rebinding = false;
+  private readonly revokedDevices = new Set<string>();
   constructor(private readonly userData: string, private readonly handler: RemoteServerHandler) {}
 
   static addresses(): string[] {
@@ -35,8 +47,37 @@ export class RemoteHost {
       this.store = store;
       this.server = server;
       this.binding = { host, port, fingerprint: identity.fingerprint };
+      this.identity = identity;
+      this.discovery = new RemoteDiscovery();
+      this.discovery.start(port);
+      this.monitor = setInterval(() => { void this.rebindIfAddressChanged(); }, 15_000);
+      this.monitor.unref();
       logger.info('PhoneRemote', 'Remote listener started', { host, port });
     } finally { this.starting = false; }
+  }
+  private async rebindIfAddressChanged(): Promise<void> {
+    const previous = this.server, binding = this.binding, identity = this.identity, store = this.store;
+    if (this.rebinding || !previous || !binding || !identity || !store) return;
+    const host = replacementRemoteAddress(binding.host, RemoteHost.addresses());
+    if (!host) return;
+    this.rebinding = true;
+    const replacement = new PairedRemoteServer({ key: identity.key, cert: identity.cert }, this.handler);
+    try {
+      const port = await replacement.start(host, binding.port);
+      if (this.server !== previous || this.store !== store) { await replacement.stop(); return; }
+      // Read the current list after the async bind so revocations cannot be restored.
+      for (const device of store.list()) if (!this.revokedDevices.has(device.id)) replacement.addDevice(device.id, Buffer.from(device.secret, 'hex'));
+      this.registry.cancel();
+      if (this.invitationId) previous.cancelInvitation(this.invitationId);
+      this.invitationId = null;
+      this.server = replacement;
+      this.binding = { host, port, fingerprint: identity.fingerprint };
+      try { await previous.stop(); } catch (error) { logger.warn('PhoneRemote', 'Previous listener did not close cleanly', { message: String(error) }); }
+      logger.info('PhoneRemote', 'Remote listener rebound after network address change', { host, port });
+    } catch (error) {
+      logger.warn('PhoneRemote', 'Could not rebind remote listener', { message: error instanceof Error ? error.message : String(error) });
+      try { await replacement.stop(); } catch { /* The listener may not have started. */ }
+    } finally { this.rebinding = false; }
   }
   status(): { running: boolean; host: string | null; devices: { id: string; name: string }[] } {
     return { running: !!this.server, host: this.binding?.host ?? null, devices: this.store?.list().map(({ id, name }) => ({ id, name })) ?? [] };
@@ -60,6 +101,7 @@ export class RemoteHost {
   }
   async revoke(id: string): Promise<void> {
     if (!this.store || !this.server) throw new Error('Remote access is not running.');
+    this.revokedDevices.add(id);
     this.server.revokeDevice(id);
     await this.store.remove(id);
   }
@@ -68,8 +110,11 @@ export class RemoteHost {
     this.registry.cancel();
     if (this.invitationId) this.server?.cancelInvitation(this.invitationId);
     this.invitationId = null;
+    if (this.monitor) clearInterval(this.monitor);
+    this.monitor = null;
+    this.discovery?.stop(); this.discovery = null;
     const server = this.server;
-    this.server = null; this.store = null; this.binding = null;
+    this.server = null; this.store = null; this.binding = null; this.identity = null;
     if (server) await server.stop();
     logger.info('PhoneRemote', 'Remote listener stopped');
   }

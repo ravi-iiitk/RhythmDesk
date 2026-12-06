@@ -26,9 +26,11 @@ data class PhoneFlowState(
     val completedBreaks: PhoneCompletedBreaks? = null,
     val followedLaptopBreak: String? = null,
     val waitingForNext: Boolean = false,
+    val postponedPostureIndex: Int? = null,
 ) {
     init {
         require(index in schedule.steps.indices && remainingMs >= 0 && shortSkips >= 0 && shortPostpones >= 0 && transitionPostpones >= 0)
+        require(postponedPostureIndex == null || postponedPostureIndex in schedule.steps.indices)
         require((holdSince == null) == holdOwners.isEmpty() && holdOwners.all { it.isNotBlank() })
         require(pendingShort == null || pendingShort.index in schedule.steps.indices && schedule.steps[pendingShort.index].kind == ActivityKind.SHORT_BREAK)
         require((pendingShort == null && periodic.pending == null) || schedule.steps.any { it.kind != ActivityKind.SHORT_BREAK })

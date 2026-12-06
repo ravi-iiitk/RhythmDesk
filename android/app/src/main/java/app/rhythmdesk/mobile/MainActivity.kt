@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
             RhythmTheme {
                 var state by remember { mutableStateOf(store.load()) }
                 var page by remember { mutableStateOf("Preview") }
-                BackHandler(enabled = page != "Preview") { page = if (page in listOf("Calendar", "Devices", "Laptop", "ActivityLog", "Settings")) "More" else "Preview" }
+                BackHandler(enabled = page != "Preview") { page = if (page in listOf("Devices", "Laptop", "ActivityLog", "Settings")) "More" else "Preview" }
                 var mode by remember { mutableStateOf(modeStore.load()) }
                 var wakeEnabled by remember { mutableStateOf(wake.enabled()) }
                 var disciplineEnabled by remember { mutableStateOf(disciplineRuntime.enabled()) }
@@ -78,7 +78,7 @@ class MainActivity : ComponentActivity() {
                             Image(painterResource(R.drawable.rhythmdesk_logo), contentDescription = null, modifier = Modifier.size(40.dp))
                             Spacer(Modifier.width(10.dp))
                             Text("RhythmDesk", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
-                            if (page in listOf("Calendar", "Devices", "Laptop", "ActivityLog", "Settings")) TextButton(onClick = { page = "More" }) { Text("‹  All tools") }
+                            if (page in listOf("Devices", "Laptop", "ActivityLog", "Settings")) TextButton(onClick = { page = "More" }) { Text("‹  All tools") }
                         }
                         when (page) {
                             "More" -> MoreScreen { page = it }
@@ -133,8 +133,8 @@ class MainActivity : ComponentActivity() {
                             "Discipline" -> Column(Modifier.weight(1f)) {
                                 DisciplineEditor(DisciplineStore(this@MainActivity), automaticSettings = {
                                 Surface(color = Panel, shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Automatic Discipline · experimental", style = MaterialTheme.typography.titleMedium)
-                                Text("Experimental overlay: timed commitments can provide access. It has not been tested on a phone.", style = MaterialTheme.typography.bodySmall)
+                                Text("Phone Discipline protection · experimental", style = MaterialTheme.typography.titleMedium)
+                                Text("Controls automatic protection for phone sessions only. Laptop sessions remain read-only. Timed commitments can provide access.", style = MaterialTheme.typography.bodySmall)
                                 Button(enabled = mode.phoneEnabled || disciplineEnabled, onClick = {
                                     when {
                                         !disciplineEnabled && !Settings.canDrawOverlays(this@MainActivity) -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -144,7 +144,7 @@ class MainActivity : ComponentActivity() {
                                             if (disciplineEnabled && DisciplineWindows.active(DisciplineStore(this@MainActivity).load(), System.currentTimeMillis(), ZoneId.systemDefault(), disciplineRuntime.dismissed(System.currentTimeMillis())) != null) startForegroundService(Intent(this@MainActivity, FocusProtectionService::class.java))
                                         }
                                     }
-                                }) { Text(if (disciplineEnabled) "Disable Discipline preview" else if (!Settings.canDrawOverlays(this@MainActivity)) "Allow overlay" else if (!wake.canSchedule()) "Allow alarms" else "Enable Discipline preview") }
+                                }) { Text(if (disciplineEnabled) "Disable phone protection" else if (!Settings.canDrawOverlays(this@MainActivity)) "Allow overlay" else if (!wake.canSchedule()) "Allow alarms" else "Enable phone protection") }
                                 } }
                                 }, onChanged = {
                                     wake.refresh()

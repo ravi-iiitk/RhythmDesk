@@ -27,6 +27,10 @@ object PhoneCommitmentCodec {
         return values
     }
 }
+internal object PhoneCommitmentTiming {
+    fun valid(start: Long, end: Long, now: Long, zone: ZoneId): Boolean =
+        end > start && end > now && !Instant.ofEpochMilli(start).atZone(zone).toLocalDate().isBefore(Instant.ofEpochMilli(now).atZone(zone).toLocalDate())
+}
 class PlannedPhoneAccess(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("phone_commitments", Context.MODE_PRIVATE)
@@ -53,7 +57,7 @@ class PlannedPhoneAccess(context: Context) {
     }
     @Synchronized fun add(reason: PhoneCommitmentReason, start: Long, end: Long, now: Long, zone: ZoneId) {
         ensureEditable(now)
-        require(end > start && end > now && Instant.ofEpochMilli(start).atZone(zone).toLocalDate() == Instant.ofEpochMilli(now).atZone(zone).toLocalDate()) { "Choose a valid time that starts today." }
+        require(PhoneCommitmentTiming.valid(start, end, now, zone)) { "Choose a valid time starting today or later." }
         val value = PhoneCommitment(UUID.randomUUID().toString(), reason, start, end)
         check(prefs.edit().putString("data", PhoneCommitmentCodec.encode(list(now) + value)).commit())
     }

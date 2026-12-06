@@ -1,7 +1,7 @@
-import { DEFAULT_GENERAL_SETTINGS, GeneralSettings, Schedule } from '../shared/types';
+import { DEFAULT_GENERAL_SETTINGS, DisciplineSession, GeneralSettings, Schedule } from '../shared/types';
 
 /** Only schedule data and shared duration controls leave the laptop. */
-export function remoteConfiguration(schedules: Schedule[], settings: GeneralSettings): unknown {
+export function remoteConfiguration(schedules: Schedule[], settings: GeneralSettings, disciplineSessions: DisciplineSession[] = []): unknown {
   const durationOptions = (value: unknown, fallback: number[]): number[] => {
     if (!Array.isArray(value)) return [...fallback];
     const valid = [...new Set(value.filter((item): item is number => Number.isSafeInteger(item) && item >= 1 && item <= 60))];
@@ -9,6 +9,9 @@ export function remoteConfiguration(schedules: Schedule[], settings: GeneralSett
   };
   return {
     version: 1,
+    disciplineSessions: disciplineSessions.map(({ id, name, startTime, endTime, daysOfWeek, dates, enabled, mode }) => ({
+      id, name, startTime, endTime, daysOfWeek, dates, enabled, mode,
+    })),
     schedules: schedules.map(schedule => ({
       id: schedule.id, name: schedule.name, enabled: schedule.enabled, activeDays: schedule.activeDays,
       startTime: schedule.startTime, endTime: schedule.endTime, priority: schedule.priority, createdAt: schedule.createdAt,

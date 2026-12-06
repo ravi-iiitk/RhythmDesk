@@ -31,8 +31,8 @@ export default function ImportantTimePage() {
     setStatus(calendar); setAccounts(events); setPlanned(commitments.windows);
   }, []);
   useEffect(() => {
-    void load().catch(() => setMessage('Could not load Important Time.')).finally(() => setLoading(false));
-    const timer = setInterval(() => { void load().catch(() => setMessage('Could not refresh Important Time.')); }, 15000);
+    void load().catch(() => setMessage('Could not load Events.')).finally(() => setLoading(false));
+    const timer = setInterval(() => { void load().catch(() => setMessage('Could not refresh Events.')); }, 15000);
     return () => clearInterval(timer);
   }, [load]);
 
@@ -44,7 +44,7 @@ export default function ImportantTimePage() {
   };
 
   return <div className="page important-page">
-    <header className="important-heading"><div><h1>Important Time</h1><p className="text-muted">Plan commitments and see synced calendar events by account.</p></div></header>
+    <header className="important-heading"><div><h1>Events</h1><p className="text-muted">Plan commitments and see synced calendar events by account.</p></div></header>
     {message && <div className="important-alert" role="alert">{message}</div>}
     <section className="card important-card" aria-labelledby="planned-heading">
       <div className="important-section-heading"><div><h2 id="planned-heading">Plan today</h2><p className="text-muted">Add a commitment before a strict session starts. Access is available only for its scheduled time.</p></div></div>

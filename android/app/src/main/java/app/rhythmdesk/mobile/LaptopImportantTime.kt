@@ -62,10 +62,11 @@ object LaptopImportantTime {
         if (DeviceModeStore(context).load() != DeviceMode.BOTH) { accept(started, null, System.currentTimeMillis()); return }
         val pairing = runCatching { PairingVault(context).load() }.getOrNull()
         if (pairing == null) { accept(started, null, System.currentTimeMillis()); return }
+        val vault = PairingVault(context)
         val response = runCatching {
             val client = PinnedLaptopClient(pairing.host, pairing.port, pairing.deviceId, pairing.secret, pairing.certificateFingerprint)
             JSONObject(client.request("GET", "/v1/status"))
-        }.getOrNull()
+        }.getOrNull() ?: runCatching { LaptopDiscovery.recover(pairing, vault)?.let(::JSONObject) }.getOrNull()
         if (response == null) {
             synchronized(this) { if (started >= latestCompletedRequest) { latestCompletedRequest = started; liveStatus = liveStatus?.copy(connected = false) ?: LiveStatus(System.currentTimeMillis(), false, null, null, false, "") } }
             return

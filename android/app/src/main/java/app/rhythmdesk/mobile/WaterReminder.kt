@@ -4,4 +4,6 @@ package app.rhythmdesk.mobile
 object WaterReminder {
     fun due(enabled: Boolean, intervalMinutes: Int, lastAt: Long, now: Long, available: Boolean): Boolean =
         enabled && available && intervalMinutes in 5..60 && lastAt > 0 && now >= lastAt && now - lastAt >= intervalMinutes * 60_000L
+    fun overlayAllowed(screenOn: Boolean, important: Boolean, focus: Boolean, protected: Boolean, inBreak: Boolean, inRest: Boolean, inCall: Boolean = false): Boolean =
+        screenOn && !important && !focus && !protected && !inBreak && !inRest && !inCall
 }

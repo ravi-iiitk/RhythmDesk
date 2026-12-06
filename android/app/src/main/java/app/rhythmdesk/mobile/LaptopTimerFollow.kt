@@ -60,6 +60,7 @@ object LaptopTimerFollow {
         val eligible = enabled && !important && fresh && laptop != null && !laptop.flowStale &&
             state.schedule.id == "laptop:${laptop.scheduleId}" && state.origin != RunOrigin.STANDALONE_REST
         var current = if (!eligible || laptop?.paused != true) PhoneTimerHold.release(state, OWNER, now) else state
+        if (current.postponedPostureIndex != null && current.postponedPostureIndex != current.index && current.shortReturn == null) current = current.copy(postponedPostureIndex = null)
         if (!eligible || laptop == null) return current
         val occurrence = breakKind(laptop.phase)?.let { if (laptop.phaseStartedAt > 0) "${laptop.scheduleId}:${laptop.phase}:${laptop.phaseStartedAt}" else null }
         if (occurrence != null && (current.periodic.active == breakKind(laptop.phase) ||
@@ -69,6 +70,8 @@ object LaptopTimerFollow {
         if (current.holdOwners.any { it != OWNER } || protectedActivity(current) || PhoneProtectionPolicy.protected(current, protection)) return current
         if (laptop.paused) return if (current.paused) current else PhoneTimerHold.acquire(current, OWNER, now)
         if (current.paused) return current
+        // Keep the user-selected continuation of the previous posture until its timer ends.
+        if (current.postponedPostureIndex == current.index) return current
         val remaining = (laptop.remainingMs - (now - laptop.receivedAt)).coerceAtLeast(1)
         val zone = ZoneId.systemDefault()
         val breakType = breakKind(laptop.phase)

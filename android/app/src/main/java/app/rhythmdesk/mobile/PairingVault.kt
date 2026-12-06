@@ -15,6 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 data class LaptopPairing(val host: String, val port: Int, val deviceId: String, val secret: ByteArray, val certificateFingerprint: ByteArray)
 
 class PairingVault(context: Context) {
+    private companion object { val lock = Any() }
     private val appContext = context.applicationContext
     private val preferences = context.applicationContext.getSharedPreferences("paired_laptop", Context.MODE_PRIVATE)
     private val discipline = LaptopDisciplineStore(context)
@@ -29,7 +30,7 @@ class PairingVault(context: Context) {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
         return generator.generateKey()
     }
-    fun save(pairing: LaptopPairing) {
+    private fun write(pairing: LaptopPairing) {
         // Validate inputs using the same restrictions as the actual connection.
         PinnedLaptopClient(pairing.host, pairing.port, pairing.deviceId, pairing.secret, pairing.certificateFingerprint)
         val json = JSONObject().put("host", pairing.host).put("port", pairing.port).put("deviceId", pairing.deviceId)
@@ -40,10 +41,14 @@ class PairingVault(context: Context) {
         val ciphertext = cipher.doFinal(json.toByteArray(Charsets.UTF_8))
         check(preferences.edit().putString("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putString("data", Base64.encodeToString(ciphertext, Base64.NO_WRAP)).commit()) { "Could not save paired laptop." }
+    }
+    fun save(pairing: LaptopPairing) = synchronized(lock) {
+        write(pairing)
         discipline.save(null)
         LaptopImportantTime.clearSaved(appContext)
     }
-    fun load(): LaptopPairing? {
+    fun load(): LaptopPairing? = synchronized(lock) { loadLocked() }
+    private fun loadLocked(): LaptopPairing? {
         val data = preferences.getString("data", null) ?: return null
         val iv = preferences.getString("iv", null) ?: error("Paired laptop data is incomplete.")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -53,5 +58,11 @@ class PairingVault(context: Context) {
         PinnedLaptopClient(pairing.host, pairing.port, pairing.deviceId, pairing.secret, pairing.certificateFingerprint)
         return pairing
     }
-    fun clear() { check(preferences.edit().clear().commit()) { "Could not remove paired laptop." }; discipline.save(null); LaptopImportantTime.clearSaved(appContext) }
+    fun updateAddress(expected: LaptopPairing, host: String, port: Int): Boolean = synchronized(lock) {
+        val current = loadLocked() ?: return@synchronized false
+        if (current.deviceId != expected.deviceId || !java.security.MessageDigest.isEqual(current.secret, expected.secret) || !java.security.MessageDigest.isEqual(current.certificateFingerprint, expected.certificateFingerprint)) return@synchronized false
+        write(current.copy(host = host, port = port))
+        true
+    }
+    fun clear() = synchronized(lock) { check(preferences.edit().clear().commit()) { "Could not remove paired laptop." }; discipline.save(null); LaptopImportantTime.clearSaved(appContext) }
 }

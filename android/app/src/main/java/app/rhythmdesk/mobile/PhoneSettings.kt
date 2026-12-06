@@ -6,12 +6,12 @@ import android.provider.Settings
 import android.os.PowerManager
 import android.net.Uri
 import android.app.NotificationManager
-import android.app.NotificationChannel
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -62,6 +62,8 @@ fun PhoneSettingsPanel(context: Context) {
     var logRetention by remember { mutableIntStateOf(settings.logRetentionDays()) }
     var screenOffIdle by remember { mutableStateOf(settings.screenOffIdleEnabled()) }
     var screenOffMinutes by remember { mutableIntStateOf(settings.screenOffIdleMinutes()) }
+    var soundVolume by remember { mutableIntStateOf(PhoneSounds.volume(context)) }
+    var soundRefresh by remember { mutableIntStateOf(0) }
     var permissionRefresh by remember { mutableIntStateOf(0) }
     DisposableEffect(context) {
         val lifecycle = (context as? ComponentActivity)?.lifecycle
@@ -137,21 +139,46 @@ fun PhoneSettingsPanel(context: Context) {
                     Slider(value = waterInterval.toFloat(), onValueChange = { waterInterval = (it / 5).toInt().coerceIn(1, 12) * 5 }, onValueChangeFinished = { settings.setWaterInterval(waterInterval) }, valueRange = 5f..60f, steps = 10)
                     Text("Dismiss notification after $waterDismiss seconds", color = SoftText)
                     Slider(value = waterDismiss.toFloat(), onValueChange = { waterDismiss = ((it / 5).toInt() * 5).coerceIn(10, 120) }, onValueChangeFinished = { settings.setWaterDismissSeconds(waterDismiss) }, valueRange = 10f..120f, steps = 21)
-                    Text("Delivered as an Android notification; notification settings control its sound.", color = SoftText, style = MaterialTheme.typography.bodySmall)
+                    Text("Shows a dismissible full-screen reminder when overlays are allowed; otherwise a notification appears.", color = SoftText, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
         Surface(color = Panel, shape = MaterialTheme.shapes.medium) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Notifications & sound", style = MaterialTheme.typography.titleMedium)
-                Text("Choose notification sounds and permissions in Android settings.", color = SoftText, style = MaterialTheme.typography.bodyMedium)
+                Text("Volume: $soundVolume%", style = MaterialTheme.typography.bodyMedium)
+                Slider(value = soundVolume.toFloat(), onValueChange = { soundVolume = it.toInt().coerceIn(0, 100) }, onValueChangeFinished = { PhoneSounds.setVolume(context, soundVolume) }, valueRange = 0f..100f)
+                Text("Sound also respects phone volume, silent mode, calls, Do Not Disturb and notification permissions.", color = SoftText, style = MaterialTheme.typography.bodySmall)
+                PhoneSounds.events.forEach { event ->
+                    key(event.id, soundRefresh) {
+                        val enabled = PhoneSounds.enabled(context, event.id)
+                        val selected = PhoneSounds.selected(context, event)
+                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Text(event.label, Modifier.weight(1f))
+                            Switch(checked = enabled, onCheckedChange = { PhoneSounds.setEnabled(context, event.id, it); soundRefresh++ })
+                        }
+                        if (enabled) {
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                PhoneSounds.tones.keys.forEach { tone -> FilterChip(selected = tone == selected, onClick = { PhoneSounds.setSelected(context, event.id, tone); soundRefresh++ }, label = { Text(tone.replaceFirstChar { it.uppercase() }) }) }
+                            }
+                            OutlinedButton(onClick = { PhoneSounds.register(context, event.id, event.label); PhoneSounds.play(context, event.id) }) { Text("Preview ${event.label.lowercase()} sound") }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+                Text("Android notification settings control whether reminders appear.", color = SoftText, style = MaterialTheme.typography.bodyMedium)
                 OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) }) { Text("Open notification settings") }
                 listOf(Triple("posture_reminders", "Posture reminders", "Posture reminder sound"), Triple("water_reminders", "Water reminders", "Water reminder sound"), Triple("break_starts", "Break starts", "Break start sound"), Triple("break_completions", "Break completions", "Break completion sound")).forEach { (id, name, label) ->
                     OutlinedButton(onClick = {
-                        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                        manager.createNotificationChannel(NotificationChannel(id, name, NotificationManager.IMPORTANCE_DEFAULT))
-                        context.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, id))
+                        PhoneSounds.register(context, id, name)
+                        context.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, PhoneSounds.channelId(id)))
                     }) { Text(label) }
+                }
+                PhoneEventNotifications.configurable.forEach { channel ->
+                    OutlinedButton(onClick = {
+                        PhoneEventNotifications.register(context, channel)
+                        context.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, PhoneSounds.channelId(channel.id)))
+                    }) { Text(channel.settingsLabel) }
                 }
             }
         }

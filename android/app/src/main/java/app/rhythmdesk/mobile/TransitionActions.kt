@@ -15,6 +15,6 @@ object TransitionActions {
         val previous = (state.index - 1 + state.schedule.steps.size) % state.schedule.steps.size
         if (state.schedule.steps[previous].kind != sourceKind) return PhoneFlowResult.Denied(state, "The previous flow step is not the posture being continued")
         val duration = minutes * 60_000L
-        return PhoneFlowResult.Applied(state.copy(index = previous, remainingMs = duration, deadlineMs = Math.addExact(now, duration), transitionPostpones = state.transitionPostpones + 1, lastAccountingAt = now))
+        return PhoneFlowResult.Applied(state.copy(index = previous, remainingMs = duration, deadlineMs = Math.addExact(now, duration), transitionPostpones = state.transitionPostpones + 1, lastAccountingAt = now, postponedPostureIndex = previous))
     }
 }

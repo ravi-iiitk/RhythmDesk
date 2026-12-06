@@ -1,0 +1,13 @@
+const assert = require('node:assert/strict');
+const { discoveryReply } = require('../dist/main/main/remoteDiscovery');
+const { replacementRemoteAddress } = require('../dist/main/main/remoteHost');
+const query = Buffer.from('RHYTHMDESK_DISCOVER_V1');
+assert.equal(discoveryReply(query, '192.168.1.34', 48173).toString(), 'RHYTHMDESK_REMOTE_V1:48173');
+assert.equal(discoveryReply(query, '8.8.8.8', 48173), null);
+assert.equal(discoveryReply(Buffer.from('other'), '10.0.0.2', 48173), null);
+assert.equal(discoveryReply(query, '10.0.0.2', 0), null);
+assert.equal(replacementRemoteAddress('192.168.1.5', ['192.168.1.5', '10.0.0.1']), null);
+assert.equal(replacementRemoteAddress('192.168.1.5', ['192.168.1.8']), '192.168.1.8');
+assert.equal(replacementRemoteAddress('192.168.1.5', ['192.168.1.8', '10.0.0.1']), null);
+assert.equal(replacementRemoteAddress('192.168.1.5', []), null);
+console.log('Discovery only answers expected requests from private networks.');

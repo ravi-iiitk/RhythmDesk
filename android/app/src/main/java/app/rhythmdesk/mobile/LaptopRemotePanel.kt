@@ -46,7 +46,10 @@ fun LaptopRemotePanel(context: Context, enabled: Boolean, onChangeMode: () -> Un
             val result = withContext(Dispatchers.IO) { runCatching {
                 val p = vault.load() ?: error("No pairing")
                 val client = PinnedLaptopClient(p.host, p.port, p.deviceId, p.secret, p.certificateFingerprint)
-                val response = JSONObject(client.request(if (path == "/v1/status") "GET" else "POST", path, body))
+                val response = if (path == "/v1/status") {
+                    val original = runCatching { client.request("GET", path) }
+                    JSONObject(original.getOrNull() ?: LaptopDiscovery.recover(p, vault) ?: throw original.exceptionOrNull()!!)
+                } else JSONObject(client.request("POST", path, body))
                 val refreshed = if (path == "/v1/status") response else runCatching { JSONObject(client.request("GET", "/v1/status")) }.getOrNull()
                 response to refreshed
             } }

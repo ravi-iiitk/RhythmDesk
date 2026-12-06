@@ -35,7 +35,7 @@ export default function DailyAccessCheckIn() {
   return <div role="dialog" aria-modal="true" aria-label="Plan important commitments" className="important-dialog-backdrop">
     <div className="card important-dialog">
       <h2>Any important commitments today?</h2>
-      <p>Plan an interview, important call, or timed assignment in Important Time. Connected Google Calendar events are handled automatically.</p>
+      <p>Plan an interview, important call, or timed assignment in Events. Connected Google Calendar events are handled automatically.</p>
       {error && <p role="alert">{error}</p>}
       <div className="important-actions"><button className="btn btn-primary" onClick={() => void dismiss(true)}>Plan important time</button><button className="btn btn-secondary" onClick={() => void dismiss(false)}>Not now</button></div>
     </div>

@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.media.AudioManager
 import java.time.LocalTime
 import java.time.ZoneId
 import android.Manifest
@@ -29,6 +30,7 @@ class PreviewTimerService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var store: PhoneFlowStateStore
     private lateinit var breakOverlay: StrictBreakOverlay
+    private lateinit var waterOverlay: WaterOverlay
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lastTransitionNotice: String? = null
     private var nextWake: Long? = null
@@ -43,6 +45,7 @@ class PreviewTimerService : Service() {
             var current = original
             val now = System.currentTimeMillis()
             if (PhoneManualRestActions.standaloneFinished(current, now)) {
+                current.manualRest?.let { rest -> runCatching { PhoneActivityLog(this@PreviewTimerService).record("Actions", "Rest completed: ${rest.name}", current.schedule.name, now); PhoneEventNotifications.notify(this@PreviewTimerService, PhoneEventNotifications.restEnd, "Rest completed: ${rest.name}") } }
                 store.save(null); breakOverlay.hide(); updateWake(null, now)
                 startService(Intent(this@PreviewTimerService, PreviewTimerService::class.java).setAction(RECONCILE))
                 return
@@ -50,9 +53,12 @@ class PreviewTimerService : Service() {
             val optedIn = getSharedPreferences("phone_protection", MODE_PRIVATE).getBoolean("strict_breaks", false)
             val idleSettings = PhoneSettings(this@PreviewTimerService)
             val screenOn = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+            val audioMode = (getSystemService(AUDIO_SERVICE) as AudioManager).mode
+            val inCall = audioMode == AudioManager.MODE_RINGTONE || audioMode == AudioManager.MODE_IN_CALL || audioMode == AudioManager.MODE_IN_COMMUNICATION
             val permission = checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
             val planned = runCatching { PlannedPhoneAccess(this@PreviewTimerService).list(now).any { it.active(now) } }.getOrDefault(false)
             val eventActive = planned || PhoneCalendarSnapshots.active(now, permission, SelectedCalendarAccounts(this@PreviewTimerService).load()) || LaptopImportantTime.active(now, DeviceModeStore(this@PreviewTimerService).load() == DeviceMode.BOTH)
+            if (!WaterReminder.overlayAllowed(screenOn, eventActive, FocusProtectionService.running, PhoneProtectionPolicy.protected(current, optedIn), current.periodic.active != null || current.current.kind == ActivityKind.SHORT_BREAK, current.manualRest != null, inCall)) waterOverlay.hide()
             val idleAllowed = PhoneScreenOffPause.eligible(idleSettings.screenOffIdleEnabled(), DeviceModeStore(this@PreviewTimerService).load(), eventActive, screenOn)
             if (!idleAllowed) screenOffSince = null
             else if (screenOffSince == null) screenOffSince = SystemClock.elapsedRealtime()
@@ -63,6 +69,9 @@ class PreviewTimerService : Service() {
             val both = DeviceModeStore(this@PreviewTimerService).load() == DeviceMode.BOTH
             val linked = LaptopLinkHolds.apply(current, LaptopImportantTime.timer(), LaptopDisciplineStore(this@PreviewTimerService).load(now), now, both, eventActive, optedIn)
             var advanced = PhoneSessionCoordinator.advance(linked, now, ZoneId.systemDefault())
+            linked.manualRest?.let { rest ->
+                if (advanced.manualRest == null && now >= rest.endAt && now - rest.endAt <= 3_000) runCatching { PhoneActivityLog(this@PreviewTimerService).record("Actions", "Rest completed: ${rest.name}", linked.schedule.name, now); PhoneEventNotifications.notify(this@PreviewTimerService, PhoneEventNotifications.restEnd, "Rest completed: ${rest.name}") }
+            }
             val offSince = screenOffSince
             if (offSince != null && SystemClock.elapsedRealtime() - offSince >= idleSettings.screenOffIdleMinutes() * 60_000L && PhoneScreenOffPause.mayHold(advanced, optedIn)) {
                 advanced = PhoneTimerHold.acquire(advanced, "screen-off-idle", now)
@@ -91,13 +100,14 @@ class PreviewTimerService : Service() {
             updateWake(updated, now)
             val water = PhoneSettings(this@PreviewTimerService)
             if (water.waterEnabled()) {
-                val available = updated.origin != RunOrigin.STANDALONE_REST && updated.manualRest == null && updated.holdSince == null && !updated.paused && !FocusProtectionService.overlayShowing
+                val available = !eventActive && updated.origin != RunOrigin.STANDALONE_REST && updated.manualRest == null && updated.holdSince == null && !updated.paused && updated.periodic.active == null && updated.current.kind != ActivityKind.SHORT_BREAK && !PhoneProtectionPolicy.protected(updated, optedIn) && !FocusProtectionService.running
                 if (original.holdSince != null && updated.holdSince == null) water.setWaterLast(now)
                 val last = water.waterLast()
                 if (last <= 0 || now < last) water.setWaterLast(now)
                 else if (WaterReminder.due(true, water.waterInterval(), last, now, available)) {
                     water.setWaterLast(now)
                     notifyWater()
+                    if (WaterReminder.overlayAllowed(screenOn, eventActive, FocusProtectionService.running, PhoneProtectionPolicy.protected(updated, optedIn), updated.periodic.active != null || updated.current.kind == ActivityKind.SHORT_BREAK, updated.manualRest != null, inCall)) waterOverlay.show(water.waterDismissSeconds())
                 }
             }
             if (updated.holdSince == null && !updated.paused && updated.periodic.active == null &&
@@ -124,11 +134,12 @@ class PreviewTimerService : Service() {
         dashboardUndo = null
         durationReset = PhoneDurationResetStore(this).load()
         breakOverlay = StrictBreakOverlay(this)
+        waterOverlay = WaterOverlay(this, handler)
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(CHANNEL, "Preview timer", NotificationManager.IMPORTANCE_LOW))
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(POSTURE_CHANNEL, "Posture reminders", NotificationManager.IMPORTANCE_DEFAULT))
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(WATER_CHANNEL, "Water reminders", NotificationManager.IMPORTANCE_DEFAULT))
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(BREAK_START_CHANNEL, "Break starts", NotificationManager.IMPORTANCE_DEFAULT))
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(BREAK_END_CHANNEL, "Break completions", NotificationManager.IMPORTANCE_DEFAULT))
+        PhoneSounds.register(this, POSTURE_CHANNEL, "Posture reminders")
+        PhoneSounds.register(this, WATER_CHANNEL, "Water reminders")
+        PhoneSounds.register(this, BREAK_START_CHANNEL, "Break starts")
+        PhoneSounds.register(this, BREAK_END_CHANNEL, "Break completions")
         scope.launch {
             while (true) {
                 val now = System.currentTimeMillis()
@@ -244,6 +255,7 @@ class PreviewTimerService : Service() {
         if (action == HOLD_DISCIPLINE) current = PhoneTimerHold.acquire(current, "discipline", now)
         if (action == RELEASE_DISCIPLINE) current = PhoneTimerHold.release(current, "discipline", now)
         val beforeAction = current
+        if (standaloneStarted) beforeAction.manualRest?.let { rest -> runCatching { PhoneActivityLog(this).record("Actions", "Rest started: ${rest.name}", beforeAction.schedule.name, now); PhoneEventNotifications.notify(this, PhoneEventNotifications.restStart, "Rest started: ${rest.name}") } }
         current = when (action) {
             START_REST, START_STRICT_REST -> if (standaloneStarted) current else when (val result = PhoneManualRestActions.start(current, intent?.getIntExtra(MINUTES, 0) ?: 0, action == START_STRICT_REST, now, protectionEnabled, intent?.getStringExtra(REST_NAME) ?: "Rest")) {
                 is PhoneFlowResult.Applied -> result.state
@@ -343,6 +355,10 @@ class PreviewTimerService : Service() {
         if (action != null && action in undoable && current != beforeAction) dashboardUndo = PhoneDashboardUndo.capture(undoable.getValue(action), beforeAction, current, now, protectionEnabled)
         else if (action != null && action !in setOf(START, RECONCILE, RECONCILE_LAPTOP)) dashboardUndo = null
         if (current.origin == RunOrigin.STANDALONE_REST && current.manualRest == null) {
+            if (action == FINISH_REST && beforeAction.manualRest != null) runCatching {
+                PhoneActivityLog(this).record("Actions", "Ended rest early: ${beforeAction.manualRest.name}", beforeAction.schedule.name, now)
+                PhoneEventNotifications.notify(this, PhoneEventNotifications.restEnd, "Rest ended: ${beforeAction.manualRest.name}")
+            }
             store.save(null); breakOverlay.hide(); updateWake(null, now)
             startService(Intent(this, PreviewTimerService::class.java).setAction(RECONCILE))
             return START_NOT_STICKY
@@ -353,7 +369,11 @@ class PreviewTimerService : Service() {
         }
         if (current != beforeAction) {
             val label = when (action) { PAUSE -> "Paused timer"; RESUME -> "Resumed timer"; START_NEXT -> "Started next activity"; RESTART -> "Restarted activity"; SKIP -> "Skipped activity or break"; POSTPONE -> "Postponed break"; POSTPONE_TRANSITION -> "Postponed transition"; EXTEND -> "Extended duration"; REDUCE -> "Reduced duration"; FINISH_BREAK -> "Ended break early"; RESET_SESSION -> "Reset session"; RESET_LIMITS -> "Reset daily limits"; RESET_COUNTERS -> "Reset counters and limits"; UNDO_ACTION, UNDO_DURATION -> "Undid dashboard action"; RESET_DURATION -> "Reset duration"; SHUFFLE_FLOW -> "Shuffled flow"; REVERSE_FLOW -> "Reversed flow"; APPLY_FLOW_ORDER -> "Applied flow order"; START_AD_HOC_BREAK -> "Started a break"; START_PENDING -> "Started postponed break"; START_REST, START_STRICT_REST -> "Started rest"; FINISH_REST -> "Ended rest"; else -> null }
-            if (label != null) runCatching { PhoneActivityLog(this).record("Actions", label, current.schedule.name, now) }
+            if (label != null) runCatching {
+                val category = if ((action == SKIP && (beforeAction.periodic.active != null || beforeAction.periodic.pending != null || beforeAction.pendingShort != null || beforeAction.current.kind == ActivityKind.SHORT_BREAK)) || action == POSTPONE || action == START_AD_HOC_BREAK || action == START_PENDING || action == FINISH_BREAK) "Breaks" else "Actions"
+                PhoneActivityLog(this).record(category, label, current.schedule.name, now)
+                PhoneEventNotifications.forAction(action)?.let { PhoneEventNotifications.notify(this, it, label) }
+            }
         }
         store.save(current)
         updateWake(current, now)
@@ -362,26 +382,26 @@ class PreviewTimerService : Service() {
         handler.post(tick)
         return START_STICKY
     }
-    override fun onDestroy() { handler.removeCallbacks(tick); scope.cancel(); breakOverlay.hide(); super.onDestroy() }
+    override fun onDestroy() { handler.removeCallbacks(tick); scope.cancel(); breakOverlay.hide(); waterOverlay.hide(); super.onDestroy() }
     internal fun emergencyStopPreview() { durationUndo = null; durationReset = null; dashboardUndo = null; PhoneDurationResetStore(this).save(null); store.save(null); updateWake(null, System.currentTimeMillis()); stopSelf() }
     override fun onBind(intent: Intent?): IBinder? = null
     private fun notifyPosture(state: PhoneFlowState, importantTime: Boolean) {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val reminder = Notification.Builder(this, POSTURE_CHANNEL).setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+        val reminder = Notification.Builder(this, PhoneSounds.channelId(POSTURE_CHANNEL)).setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(state.current.displayLabel())
             .setContentText(if (importantTime) "Your posture schedule continues during Important Time." else "It's time to change posture.")
             .setContentIntent(open).setAutoCancel(true).build()
-        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(POSTURE_NOTIFICATION_ID, reminder) } catch (_: SecurityException) { }
+        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(POSTURE_NOTIFICATION_ID, reminder); if (!importantTime) PhoneSounds.play(this, POSTURE_CHANNEL) } catch (_: SecurityException) { }
     }
     private fun notifyWater() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val reminder = Notification.Builder(this, WATER_CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Time to drink water").setContentText("Take a moment to hydrate.").setContentIntent(open).setAutoCancel(true).setTimeoutAfter(PhoneSettings(this).waterDismissSeconds() * 1000L).build()
-        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(WATER_NOTIFICATION_ID, reminder) } catch (_: SecurityException) { }
+        val reminder = Notification.Builder(this, PhoneSounds.channelId(WATER_CHANNEL)).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Time to drink water").setContentText("Take a moment to hydrate.").setContentIntent(open).setAutoCancel(true).setTimeoutAfter(PhoneSettings(this).waterDismissSeconds() * 1000L).build()
+        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(WATER_NOTIFICATION_ID, reminder); PhoneSounds.play(this, WATER_CHANNEL) } catch (_: SecurityException) { }
     }
     private fun notifyBreak(text: String, channel: String, id: Int) {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val reminder = Notification.Builder(this, channel).setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle(text).setContentText("Your phone schedule has changed.").setContentIntent(open).setAutoCancel(true).build()
-        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(id, reminder) } catch (_: SecurityException) { }
+        val reminder = Notification.Builder(this, PhoneSounds.channelId(channel)).setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle(text).setContentText("Your phone schedule has changed.").setContentIntent(open).setAutoCancel(true).build()
+        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(id, reminder); PhoneSounds.play(this, channel) } catch (_: SecurityException) { }
     }
     private fun notification(state: PhoneFlowState): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)

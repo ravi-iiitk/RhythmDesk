@@ -10,9 +10,13 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -42,7 +46,7 @@ fun PairingScanner(onDismiss: () -> Unit, onManual: () -> Unit, onCode: (String)
     LaunchedEffect(Unit) { if (!permission) launcher.launch(Manifest.permission.CAMERA) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val claimed = remember { AtomicBoolean(false) }
-    val previewView = remember { PreviewView(context) }
+    val previewView = remember { PreviewView(context).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE } }
     DisposableEffect(permission, owner) {
         var disposed = false
         var provider: ProcessCameraProvider? = null
@@ -97,7 +101,12 @@ fun PairingScanner(onDismiss: () -> Unit, onManual: () -> Unit, onCode: (String)
                     TextButton(onClick = onDismiss) { Text("Cancel") }
                 }
                 Text("Point your camera at the QR code in RhythmDesk on your laptop.", color = SoftText)
-                if (permission && error == null) AndroidView(factory = { previewView }, modifier = Modifier.fillMaxWidth().weight(1f))
+                if (permission && error == null) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        AndroidView(factory = { previewView }, modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(20.dp)).border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(20.dp)))
+                    }
+                    Text("Fit the QR code inside the square.", color = SoftText, style = MaterialTheme.typography.bodySmall)
+                }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (!permission) OutlinedButton(onClick = { launcher.launch(Manifest.permission.CAMERA) }) { Text("Allow camera") }
                 if (error != null && permission) OutlinedButton(onClick = { error = null; claimed.set(false) }) { Text("Try scanning again") }

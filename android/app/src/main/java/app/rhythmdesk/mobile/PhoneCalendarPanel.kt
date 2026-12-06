@@ -21,6 +21,8 @@ import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.LocalTime
+import java.time.LocalDate
+import android.app.DatePickerDialog
 import java.time.format.DateTimeFormatter
 
 @Composable
@@ -38,6 +40,8 @@ fun PhoneCalendarPanel(context: Context, requestPermission: () -> Unit) {
     var reason by remember { mutableStateOf(PhoneCommitmentReason.INTERVIEW) }
     var startText by remember { mutableStateOf("") }
     var endText by remember { mutableStateOf("") }
+    var startDate by remember { mutableStateOf(LocalDate.now()) }
+    var endDate by remember { mutableStateOf(LocalDate.now()) }
     var planError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { while (true) { checkingPermission = System.currentTimeMillis(); delay(1000) } }
     val granted = remember(checkingPermission) { context.checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED }
@@ -52,10 +56,15 @@ fun PhoneCalendarPanel(context: Context, requestPermission: () -> Unit) {
     }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Important Time", style = MaterialTheme.typography.headlineSmall)
-        Text("Plan today", style = MaterialTheme.typography.titleMedium)
+        Text("Plan important time", style = MaterialTheme.typography.titleMedium)
         Text("Plan a call, interview or assignment before a strict session starts. Your posture timer keeps running.", color = SoftText, style = MaterialTheme.typography.bodyMedium)
         Row(Modifier.horizontalScroll(rememberScrollState())) { PhoneCommitmentReason.entries.forEach { option -> FilterChip(selected = option == reason, onClick = { reason = option }, label = { Text(option.label) }, modifier = Modifier.padding(end = 4.dp)) } }
-        TimePickerField("Start today", startText) { startText = it }
+        fun chooseDate(date: LocalDate, onSelect: (LocalDate) -> Unit) {
+            DatePickerDialog(context, { _, year, month, day -> onSelect(LocalDate.of(year, month + 1, day)) }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+        }
+        OutlinedButton(onClick = { chooseDate(startDate) { selected -> startDate = selected; if (endDate < selected) endDate = selected } }, modifier = Modifier.fillMaxWidth()) { Text("Start date · $startDate") }
+        TimePickerField("Start time", startText) { startText = it }
+        OutlinedButton(onClick = { chooseDate(endDate) { endDate = it } }, modifier = Modifier.fillMaxWidth()) { Text("End date · $endDate") }
         TimePickerField("End time", endText) { endText = it }
         val planningRestriction = runCatching { plannedStore.ensureEditable(checkingPermission) }.exceptionOrNull()?.message
         val focusActive = planningRestriction != null
@@ -63,14 +72,11 @@ fun PhoneCalendarPanel(context: Context, requestPermission: () -> Unit) {
             val result = runCatching {
                 val zone = ZoneId.systemDefault()
                 val now = System.currentTimeMillis()
-                val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
                 val start = LocalTime.parse(startText.trim())
                 val end = LocalTime.parse(endText.trim())
-                require(start != end) { "Start and end must be different." }
-                val endDate = if (end < start) today.plusDays(1) else today
-                plannedStore.add(reason, today.atTime(start).atZone(zone).toInstant().toEpochMilli(), endDate.atTime(end).atZone(zone).toInstant().toEpochMilli(), now, zone)
+                plannedStore.add(reason, startDate.atTime(start).atZone(zone).toInstant().toEpochMilli(), endDate.atTime(end).atZone(zone).toInstant().toEpochMilli(), now, zone)
             }
-            result.onSuccess { commitments = plannedStore.list(System.currentTimeMillis()); startText = ""; endText = ""; planError = null }.onFailure { planError = "Enter valid times in 24-hour HH:mm format, starting today and ending in the future." }
+            result.onSuccess { commitments = plannedStore.list(System.currentTimeMillis()); startText = ""; endText = ""; planError = null }.onFailure { planError = "Choose a start date of today or later and an end after the start and current time." }
         }) { Text("Add commitment") }
         if (focusActive) Text(planningRestriction ?: "Planning is unavailable during this session.", style = MaterialTheme.typography.bodySmall)
         planError?.let { Text(it, color = MaterialTheme.colorScheme.error) }

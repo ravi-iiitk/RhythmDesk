@@ -62,6 +62,7 @@ object LaptopConfigurationValidator {
             schedule.getString("startTime")
             schedule.getString("endTime")
         }
+        LaptopDisciplineSnapshot.parse(data)
         val settings = data.getJSONObject("settings")
         for (name in listOf("extendOptions", "preponeOptions")) {
             val array = settings.getJSONArray(name)

@@ -334,7 +334,7 @@ function App() {
           <li>
             <NavLink to="/important-time" className={({ isActive }) => isActive ? 'active' : ''}>
               <span className="nav-icon">🗓️</span>
-              Important Time
+              Events
             </NavLink>
           </li>
           <li>

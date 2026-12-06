@@ -27,9 +27,11 @@ fun DisciplineEditor(store: DisciplineStore, automaticSettings: @Composable () -
 
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Discipline sessions", style = MaterialTheme.typography.headlineSmall)
-        Text("Create time away from your phone. Automatic protection is experimental.", color = SoftText, style = MaterialTheme.typography.bodyMedium)
+        LaptopDisciplinePanel(LocalContext.current)
+        Text("Phone sessions", style = MaterialTheme.typography.titleLarge)
+        Text("Create separate time away from your phone. Laptop sessions are shown above for reference only.", color = SoftText, style = MaterialTheme.typography.bodyMedium)
         Button(onClick = { editing = null; showingEditor = true }) { Text("Add session") }
-        if (rules.isEmpty()) Text("No Discipline sessions yet.")
+        if (rules.isEmpty()) Text("No phone sessions yet.")
         rules.forEach { rule ->
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

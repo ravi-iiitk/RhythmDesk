@@ -36,11 +36,39 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
     val phoneSettings = remember { PhoneSettings(context) }
     var voiceResult by remember { mutableStateOf<String?>(null) }
     var voiceCommand by remember { mutableStateOf<PhoneVoiceCommand?>(null) }
+    var voiceTarget by remember { mutableStateOf<PhoneVoiceTarget?>(null) }
     val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() else null
         if (spoken != null) { voiceResult = spoken; voiceCommand = PhoneVoiceParser.parse(spoken) }
     }
-    if (voiceResult != null) AlertDialog(onDismissRequest = { voiceResult = null; voiceCommand = null }, title = { Text("Voice command") }, text = { Text(if (voiceCommand == null) "Heard: $voiceResult\nTry ‘pause’, ‘skip’, ‘extend 5 minutes’ or ‘take a break 5 minutes’." else "Heard: $voiceResult\nApply this to the phone timer? Timer and strict-mode rules still apply.") }, confirmButton = { if (voiceCommand != null) TextButton(onClick = { voiceCommand?.let { onCommand(it.action, it.minutes) }; voiceResult = null; voiceCommand = null }) { Text("Apply") } }, dismissButton = { TextButton(onClick = { voiceResult = null; voiceCommand = null }) { Text("Close") } })
+    val voiceStillCurrent = voiceTarget != null && voiceTarget == PhoneVoiceTarget.from(state)
+    val voiceFocusAllowed = state != null && protectionEnabled && state.manualRest == null && state.holdSince == null && state.periodic.active == null && state.periodic.pending == null && state.pendingShort == null && state.current.kind != ActivityKind.SHORT_BREAK && !PhoneProtectionPolicy.protected(state, true) && !FocusProtectionService.running
+    val voiceQuery = voiceCommand?.action == PhoneVoiceParser.QUERY
+    val voiceSettings = voiceCommand?.action == PhoneVoiceParser.SETTINGS
+    val voiceFocus = voiceCommand?.action == PhoneVoiceParser.FOCUS
+    val voiceStatus = state?.let { current ->
+        val remaining = current.manualRest?.endAt?.let { (it - now).coerceAtLeast(0) } ?: current.periodic.endAt?.let { (it - now).coerceAtLeast(0) } ?: PhoneFlowEngine.remaining(current, now)
+        val label = current.manualRest?.name ?: when (current.periodic.active) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> current.schedule.megaName; else -> current.current.displayLabel() }
+        "$label · ${(remaining + 59_999) / 60_000} minutes remaining${if (current.holdSince != null && current.manualRest == null || current.paused && current.periodic.active == null && current.manualRest == null) " · paused" else ""}"
+    } ?: "No phone timer is running."
+    if (voiceResult != null) AlertDialog(onDismissRequest = { voiceResult = null; voiceCommand = null }, title = { Text("Voice command") }, text = { Text(when {
+        voiceCommand == null -> "Heard: $voiceResult\nTry ‘pause’, ‘time left’, ‘start focus for 30 minutes’ or ‘take a break for 5 minutes’."
+        voiceQuery -> "Heard: $voiceResult\n$voiceStatus"
+        voiceSettings -> "Heard: $voiceResult\nOpen phone settings?"
+        !voiceStillCurrent -> "Heard: $voiceResult\nThe timer changed while you were speaking. Please try again."
+        voiceFocus && !voiceFocusAllowed -> "Heard: $voiceResult\nResolve the current break or hold and enable strict phone overlays before starting Focus."
+        voiceFocus -> "Heard: $voiceResult\nStart strict Focus for ${voiceCommand?.minutes} minutes?"
+        voiceCommand?.action == PreviewTimerService.START_REST -> "Heard: $voiceResult\nStart ${voiceCommand?.name} for ${voiceCommand?.minutes} minutes? Timer and strict-mode rules still apply."
+        else -> "Heard: $voiceResult\nApply this to the phone timer? Timer and strict-mode rules still apply."
+    }) }, confirmButton = { if (voiceCommand != null && !voiceQuery && (voiceSettings || voiceStillCurrent && (!voiceFocus || voiceFocusAllowed))) TextButton(onClick = {
+        voiceCommand?.let { command -> when (command.action) {
+            PhoneVoiceParser.SETTINGS -> onNavigate("Settings")
+            PhoneVoiceParser.FOCUS -> runCatching { context.startForegroundService(Intent(context, FocusProtectionService::class.java).setAction(FocusProtectionService.START).putExtra(FocusProtectionService.MINUTES, command.minutes).putExtra(FocusProtectionService.MODE, "strict").putExtra(FocusProtectionService.VOICE_REQUEST, true)) }.onFailure { android.widget.Toast.makeText(context, "Could not start Focus. Open Device mode to try again.", android.widget.Toast.LENGTH_LONG).show() }
+            PreviewTimerService.START_REST -> onRest(command.action, command.minutes, command.name ?: "Rest")
+            else -> onCommand(command.action, command.minutes)
+        } }
+        voiceResult = null; voiceCommand = null
+    }) { Text(if (voiceSettings) "Open" else if (voiceFocus) "Start Focus" else "Apply") } }, dismissButton = { TextButton(onClick = { voiceResult = null; voiceCommand = null }) { Text("Close") } })
     val extendOptions = phoneSettings.durations(PhoneSettings.EXTEND, PhoneSettings.DEFAULT_EXTEND).sorted()
     val reduceOptions = phoneSettings.durations(PhoneSettings.REDUCE, PhoneSettings.DEFAULT_REDUCE).sorted()
     var reorderAction by remember { mutableStateOf<String?>(null) }
@@ -94,6 +122,7 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
             }
         }
         if (state != null && mode.phoneEnabled) OutlinedButton(onClick = {
+            voiceTarget = PhoneVoiceTarget.from(state)
             try { voiceLauncher.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_PROMPT, "Say a phone timer command")) }
             catch (_: ActivityNotFoundException) { voiceResult = "Speech recognition is unavailable on this phone."; voiceCommand = null }
         }) { Text("Voice command") }

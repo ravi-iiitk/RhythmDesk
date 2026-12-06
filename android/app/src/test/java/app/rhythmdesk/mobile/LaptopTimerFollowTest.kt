@@ -87,4 +87,19 @@ class LaptopTimerFollowTest {
         val paused = PhoneFlowEngine.pause(state, now, zone)
         assertTrue(LaptopTimerFollow.apply(paused, snapshot(), now, true, false, true).paused)
     }
+    @Test fun localTransitionPostponementIsNotOverwrittenByLaptopAndSurvivesRestart() {
+        val configured = schedule.copy(allowTransitionPostpone = true, transitionMaxPostpones = 3, transitionPostponeMinutes = setOf(2))
+        val transition = state.copy(schedule = configured, index = 1, remainingMs = 20_000, deadlineMs = now + 20_000)
+        val postponed = (TransitionActions.postpone(transition, 2, now) as PhoneFlowResult.Applied).state
+        val restored = PhoneFlowStateCodec.decode(PhoneFlowStateCodec.encode(postponed))
+        val remote = snapshot().copy(phase = "sit-to-stand-transition", flowStepIndex = 1, remainingMs = 20_000)
+        val followed = LaptopTimerFollow.apply(restored, remote, now + 1_000, true, false, true)
+        assertEquals(ActivityKind.SIT, followed.current.kind)
+        assertEquals(119_000, PhoneFlowEngine.remaining(followed, now + 1_000))
+        val due = now + 120_000
+        val advanced = PhoneSessionCoordinator.advance(followed, due, zone)
+        val after = LaptopTimerFollow.apply(advanced, remote.copy(receivedAt = due), due, true, false, true)
+        assertEquals(ActivityKind.SIT_TO_STAND, after.current.kind)
+        assertNull(after.postponedPostureIndex)
+    }
 }

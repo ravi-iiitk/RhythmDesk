@@ -13,7 +13,6 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 import java.util.Locale
 
@@ -27,9 +26,7 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
     private var seen = emptySet<String>()
     private var message: String? = null
     private var state: PhoneFlowState? = null
-    private var controlScrollX = 0
     private var contentScrollY = 0
-    private var controlScroller: HorizontalScrollView? = null
     private var contentScroller: ScrollView? = null
     private var dismissedCustomKey: String? = null
     private fun customKey(value: PhoneFlowState) = "${value.schedule.id}:${value.index}:${value.deadlineMs}"
@@ -51,6 +48,20 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
         setTextColor(Color.WHITE); background = background(panel, Color.rgb(63, 84, 111))
         setPadding(dp(16), 0, dp(16), 0)
         setOnClickListener { action() }
+    }
+    private fun addActionGrid(content: LinearLayout, actions: List<Button>) {
+        actions.chunked(2).forEach { pair ->
+            val row = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL }
+            pair.forEachIndexed { index, action ->
+                val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (index > 0) marginStart = dp(8)
+                    bottomMargin = dp(8)
+                }
+                row.addView(action, params)
+            }
+            if (pair.size == 1) row.addView(android.view.View(service), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(8) })
+            content.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
     }
     private fun emergencyButton() = button("Emergency access") {
         challengeStartedAt = SystemClock.elapsedRealtime(); challenge = EmergencyChallenge.create(challengeStartedAt, seen)
@@ -86,16 +97,14 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
     private fun render() {
         val target = root ?: return
         val current = state ?: return
-        controlScroller?.let { controlScrollX = it.scrollX }
         contentScroller?.let { contentScrollY = it.scrollY }
-        controlScroller = null
         contentScroller = null
         countdown = null
         target.removeAllViews()
         val question = challenge
         // Keep the escape action outside the scrolling content, even on a small display.
         val content = LinearLayout(service).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(12), dp(18), dp(12), dp(18)); background = background(panel) }
-        val scroll = ScrollView(service).apply { isFillViewport = true; addView(content) }
+        val scroll = ScrollView(service).apply { addView(content) }
         contentScroller = scroll
         scroll.post { scroll.scrollTo(0, contentScrollY) }
         target.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -122,7 +131,7 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
                 content.addView(label(current.current.displayLabel(), 26f).apply { setTypeface(null, Typeface.BOLD); if (isCustom && current.current.color.matches(Regex("#[0-9a-fA-F]{6}"))) setTextColor(Color.parseColor(current.current.color)) })
                 if (isCustom && current.current.message.isNotBlank()) content.addView(label(current.current.message, 16f))
                 content.addView(label(String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60), 46f).apply { setTypeface(null, Typeface.BOLD) })
-                val controls = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+                val controls = mutableListOf<Button>()
                 val pending = current.periodic.pending
                 val canSkip = if (pending != null) {
                     val options = current.schedule.breakFor(pending)
@@ -130,13 +139,14 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
                     BreakPolicy.actions(options.policy(), usage).canSkip
                 } else if (current.pendingShort != null) ShortBreakActions.skipPending(current) is PhoneFlowResult.Applied
                 else PhoneFlowEngine.skip(current, System.currentTimeMillis(), java.time.ZoneId.systemDefault()) is PhoneFlowResult.Applied
-                controls.addView(button(if (pending != null || current.pendingShort != null) "Skip pending break" else "Skip") { send(PreviewTimerService.SKIP) }.apply { isEnabled = canSkip })
-                if (isCustom && !current.current.strict && current.current.allowPause) controls.addView(button(if (current.paused) "Resume" else "Pause") { send(if (current.paused) PreviewTimerService.RESUME else PreviewTimerService.PAUSE) })
+                controls.add(button(if (pending != null || current.pendingShort != null) "Skip pending break" else "Skip") { send(PreviewTimerService.SKIP) }.apply { isEnabled = canSkip })
+                if (isCustom && !current.current.strict && current.current.allowPause) controls.add(button(if (current.paused) "Resume" else "Pause") { send(if (current.paused) PreviewTimerService.RESUME else PreviewTimerService.PAUSE) })
                 (if (isTransition) current.schedule.transitionPostponeMinutes.sorted() else emptyList()).filter { TransitionActions.postpone(current, it, System.currentTimeMillis()) is PhoneFlowResult.Applied }.forEach { minutes ->
-                    controls.addView(button(if (current.current.kind == ActivityKind.SIT_TO_STAND) "Stay seated ${minutes}m" else "Stay standing ${minutes}m") { send(PreviewTimerService.POSTPONE_TRANSITION, minutes) })
+                    controls.add(button(if (current.current.kind == ActivityKind.SIT_TO_STAND) "Stay seated ${minutes}m" else "Stay standing ${minutes}m") { send(PreviewTimerService.POSTPONE_TRANSITION, minutes) })
                 }
                 content.addView(label("Available controls", 14f).apply { setTextColor(muted) })
-                content.addView(HorizontalScrollView(service).apply { isFillViewport = true; addView(controls); controlScroller = this; post { scrollTo(controlScrollX, 0) } })
+                content.addView(controls.removeAt(0), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+                addActionGrid(content, controls)
                 if (isCustom && !current.current.strict) footer.addView(button("Close") { dismissedCustomKey = customKey(current); hide() }) else footer.addView(emergencyButton())
                 return
             }
@@ -150,18 +160,24 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
             content.addView(label(if (isShort) "Short break" else if (kind == BreakKind.MEGA) current.schedule.megaName else "Long break", 26f).apply { setTypeface(null, Typeface.BOLD) })
             content.addView(label(String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60), 46f).apply { setTypeface(null, Typeface.BOLD) })
             content.addView(label("Strict break · experimental", 14f).apply { setTextColor(muted) })
-            val controls = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+            val controls = mutableListOf<Button>()
             val pending = current.periodic.pending
             val pendingCanSkip = if (isShort && pending != null) {
                 val pendingOptions = current.schedule.breakFor(pending)
                 val pendingUsage = current.periodic.usageFor(pending)
                 BreakPolicy.actions(pendingOptions.policy(), pendingUsage).canSkip
             } else allowed.canSkip
-            controls.addView(button(if (isShort && (pending != null || current.pendingShort != null)) "Skip pending break" else "Skip") { send(PreviewTimerService.SKIP) }.apply { isEnabled = pendingCanSkip })
-            listOf(2, 5).forEach { minutes -> controls.addView(button("Extend ${minutes}m") { send(PreviewTimerService.EXTEND, minutes) }) }
-            allowed.postponeMinutes.sorted().forEach { minutes -> controls.addView(button("Postpone ${minutes}m") { send(PreviewTimerService.POSTPONE, minutes) }.apply { isEnabled = !isShort || current.pendingShort == null }) }
-            content.addView(label("Available controls · swipe for more", 14f).apply { setTextColor(muted) })
-            content.addView(HorizontalScrollView(service).apply { isFillViewport = true; addView(controls); controlScroller = this; post { scrollTo(controlScrollX, 0) } })
+            controls.add(button(if (isShort && (pending != null || current.pendingShort != null)) "Skip pending break" else "Skip") { send(PreviewTimerService.SKIP) }.apply { isEnabled = pendingCanSkip })
+            listOf(2, 5).forEach { minutes -> controls.add(button("Extend ${minutes}m") { send(PreviewTimerService.EXTEND, minutes) }) }
+            allowed.postponeMinutes.sorted().forEach { minutes -> controls.add(button("Postpone ${minutes}m") { send(PreviewTimerService.POSTPONE, minutes) }.apply { isEnabled = !isShort || current.pendingShort == null }) }
+            content.addView(label("Available controls", 14f).apply { setTextColor(muted) })
+            content.addView(controls.removeAt(0), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+            content.addView(label("Extend break", 14f).apply { setTextColor(muted) })
+            addActionGrid(content, controls.take(2))
+            if (controls.size > 2) {
+                content.addView(label("Postpone break", 14f).apply { setTextColor(muted) })
+                addActionGrid(content, controls.drop(2))
+            }
             footer.addView(emergencyButton())
         } else {
             content.addView(label("EMERGENCY ACCESS", 15f).apply { setTextColor(mint); setTypeface(null, Typeface.BOLD) })
@@ -190,6 +206,6 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
     fun hide() {
         root?.let { try { windows.removeView(it) } catch (_: RuntimeException) { } }
         root = null; challenge = null; state = null; message = null; countdown = null
-        contentScroller = null; controlScroller = null; contentScrollY = 0; controlScrollX = 0
+        contentScroller = null; contentScrollY = 0
     }
 }

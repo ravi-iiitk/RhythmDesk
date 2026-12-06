@@ -47,6 +47,7 @@ class FocusProtectionService : Service() {
     private var challengeCountdown: TextView? = null
     private var prompts = emptySet<String>()
     private var challengeVisible = false
+    private val protectionLog = PhoneProtectionLog()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val tick = object : Runnable {
         override fun run() {
@@ -101,6 +102,11 @@ class FocusProtectionService : Service() {
         val prefs = getSharedPreferences("manual_focus", MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val focusEnd = prefs.getLong("endsAt", 0)
+        if (intent?.action == START && intent.getBooleanExtra(VOICE_REQUEST, false)) {
+            val current = runCatching { PhoneFlowStateStore(this).load()?.let { PhoneSessionCoordinator.advance(it, now, ZoneId.systemDefault()) } }.getOrNull()
+            val permitted = current != null && DeviceModeStore(this).load().phoneEnabled && Settings.canDrawOverlays(this) && current.manualRest == null && current.holdSince == null && current.periodic.active == null && current.periodic.pending == null && current.pendingShort == null && current.current.kind != ActivityKind.SHORT_BREAK && !PhoneProtectionPolicy.protected(current, true) && !resolveProtection(now)
+            if (!permitted) { android.widget.Toast.makeText(this, "Focus could not start while protection or a break is active.", android.widget.Toast.LENGTH_LONG).show(); if (!resolveProtection(now)) stopSelf(); return START_NOT_STICKY }
+        }
         if (focusEnd <= now && intent?.action == START) {
             val minutes = intent.getIntExtra(MINUTES, 0)
             if (minutes !in 1..240) { stopProtection(); return START_NOT_STICKY }
@@ -121,6 +127,16 @@ class FocusProtectionService : Service() {
         val focusEnd = getSharedPreferences("manual_focus", MODE_PRIVATE).getLong("endsAt", 0)
         manualFocusActive = focusEnd > now
         endsAt = discipline?.end ?: if (focusEnd > now) focusEnd else scheduledFocus?.window?.end ?: 0L
+        val observedDiscipline = discipline?.let { ObservedProtection(it.key, it.rule.name) }
+        val observedFocus = if (manualFocusActive) ObservedProtection("manual:$focusEnd", "Phone Focus") else scheduledFocus?.window?.let { ObservedProtection(it.key, it.rule.name) }
+        val important = PhoneCalendarSnapshots.active(now, checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED, SelectedCalendarAccounts(this).load()) || LaptopImportantTime.active(now, DeviceModeStore(this).load() == DeviceMode.BOTH) || runCatching { PlannedPhoneAccess(this).list(now).any { it.active(now) } }.getOrDefault(false)
+        protectionLog.update(observedDiscipline, observedFocus).forEach { event ->
+            runCatching {
+                PhoneActivityLog(this).record("Actions", event, phoneSchedule?.name ?: "Phone", now)
+                if (!important && event.startsWith("Focus active:")) PhoneEventNotifications.notify(this, PhoneEventNotifications.focusStart, event)
+                else if (!important && event.startsWith("Focus no longer active:")) PhoneEventNotifications.notify(this, PhoneEventNotifications.focusEnd, event)
+            }
+        }
         return discipline != null || focusEnd > now || scheduledFocus != null
     }
     private fun attach(): Boolean = try {
@@ -236,6 +252,7 @@ class FocusProtectionService : Service() {
             runtime.dismiss(window.window, now)
         }
         getSharedPreferences("manual_focus", MODE_PRIVATE).edit().remove("endsAt").remove("mode").commit()
+        resolveProtection(now)
         ScheduleWake(this).refresh()
         stopProtection()
     }
@@ -248,5 +265,5 @@ class FocusProtectionService : Service() {
     private fun detach() { view?.let { try { windows.removeView(it) } catch (_: RuntimeException) { } }; view = null; overlayShowing = false; challengeCountdown = null }
     override fun onDestroy() { running = false; handler.removeCallbacks(tick); scope.cancel(); detach(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
-    companion object { const val START = "app.rhythmdesk.mobile.FOCUS_START"; const val MINUTES = "minutes"; const val MODE = "mode"; private const val CHANNEL = "phone_focus"; private const val ID = 1002; @Volatile var overlayShowing = false; private set; @Volatile var running = false; private set }
+    companion object { const val START = "app.rhythmdesk.mobile.FOCUS_START"; const val MINUTES = "minutes"; const val MODE = "mode"; const val VOICE_REQUEST = "voice_request"; private const val CHANNEL = "phone_focus"; private const val ID = 1002; @Volatile var overlayShowing = false; private set; @Volatile var running = false; private set }
 }
