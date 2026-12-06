@@ -21,4 +21,13 @@ class LaptopConfigurationValidatorTest {
     @Test fun rejectsUnknownVersion() {
         assertThrows(IllegalArgumentException::class.java) { LaptopConfigurationValidator.validate(snapshot().replace("\"version\":1", "\"version\":2")) }
     }
+    @Test fun waterSettingsAreOptionalForOlderLaptopsAndValidatedWhenPresent() {
+        val valid = snapshot().replace("\"preponeOptions\":[1,2]", "\"preponeOptions\":[1,2],\"waterReminderEnabled\":true,\"waterReminderIntervalMinutes\":25")
+        assertEquals(25, LaptopConfigurationValidator.validate(valid).getJSONObject("settings").getInt("waterReminderIntervalMinutes"))
+        assertThrows(IllegalArgumentException::class.java) { LaptopConfigurationValidator.validate(valid.replace("25", "61")) }
+        assertThrows(IllegalArgumentException::class.java) { LaptopConfigurationValidator.validate(valid.replace(",\"waterReminderEnabled\":true", "")) }
+        val withDismiss = valid.replace("\"waterReminderIntervalMinutes\":25", "\"waterReminderIntervalMinutes\":25,\"waterReminderAutoDismissSeconds\":45")
+        assertEquals(45, LaptopConfigurationValidator.validate(withDismiss).getJSONObject("settings").getInt("waterReminderAutoDismissSeconds"))
+        assertThrows(IllegalArgumentException::class.java) { LaptopConfigurationValidator.validate(withDismiss.replace("Seconds\":45", "Seconds\":121")) }
+    }
 }

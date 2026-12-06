@@ -8,8 +8,8 @@ data class PhoneCalendarEvent(val id: String, val account: String, val title: St
     fun isEligible(): Boolean = id.isNotBlank() && end > start && !allDay && !free && !declined && !cancelled
 }
 object PhoneCalendarAccess {
-    fun active(events: List<PhoneCalendarEvent>, now: Long, validUntil: Long, permission: Boolean): Boolean =
-        permission && now <= validUntil && events.any { it.isEligible() && now >= it.start && now < it.end }
+    fun active(events: List<PhoneCalendarEvent>, now: Long, validUntil: Long, permission: Boolean, selected: Set<String>): Boolean =
+        permission && now <= validUntil && events.any { it.account in selected && it.isEligible() && now >= it.start && now < it.end }
 }
 /** Shared in-process snapshot keeps overlapping protection overlays in agreement. */
 object PhoneCalendarSnapshots {
@@ -25,7 +25,11 @@ object PhoneCalendarSnapshots {
         validUntil = completedAt + MAX_AGE_MS
     }
     @Synchronized fun clear(now: Long) { events = emptyList(); validUntil = 0; requestStarted = now }
-    @Synchronized fun active(now: Long, permission: Boolean): Boolean = PhoneCalendarAccess.active(events, now, validUntil, permission)
+    @Synchronized fun restrictTo(selected: Set<String>, now: Long) {
+        events = events.filter { it.account in selected }
+        requestStarted = maxOf(requestStarted, now)
+    }
+    @Synchronized fun active(now: Long, permission: Boolean, selected: Set<String>): Boolean = PhoneCalendarAccess.active(events, now, validUntil, permission, selected)
 }
 
 /** Reads calendars the user has already synced to Android; it never edits them. */
@@ -40,18 +44,23 @@ class DeviceCalendar(private val context: Context) {
     }
     fun load(start: Long, end: Long): List<PhoneCalendarEvent> {
         require(end > start)
+        val selected = SelectedCalendarAccounts(context).load()
+        if (selected.isEmpty()) return emptyList()
         val accountByCalendar = mutableMapOf<Long, String>()
         val calendars = arrayOf(CalendarContract.Calendars._ID, CalendarContract.Calendars.ACCOUNT_NAME, CalendarContract.Calendars.ACCOUNT_TYPE, CalendarContract.Calendars.VISIBLE)
         context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, calendars, null, null, null)?.use { cursor ->
             while (cursor.moveToNext()) {
-                if (cursor.getString(2) == "com.google" && cursor.getInt(3) != 0) accountByCalendar[cursor.getLong(0)] = cursor.getString(1) ?: "Google account"
+                val account = cursor.getString(1) ?: continue
+                if (cursor.getString(2) == "com.google" && cursor.getInt(3) != 0 && account in selected) accountByCalendar[cursor.getLong(0)] = account
             }
         }
         if (accountByCalendar.isEmpty()) return emptyList()
         val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also { ContentUris.appendId(it, start); ContentUris.appendId(it, end) }.build()
         val columns = arrayOf(CalendarContract.Instances.EVENT_ID, CalendarContract.Instances.CALENDAR_ID, CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN, CalendarContract.Instances.END, CalendarContract.Instances.ALL_DAY, CalendarContract.Instances.AVAILABILITY, CalendarContract.Instances.SELF_ATTENDEE_STATUS, CalendarContract.Instances.STATUS)
         val events = mutableListOf<PhoneCalendarEvent>()
-        context.contentResolver.query(uri, columns, null, null, "${CalendarContract.Instances.BEGIN} ASC")?.use { cursor ->
+        val selection = "${CalendarContract.Instances.CALENDAR_ID} IN (${accountByCalendar.keys.joinToString(",") { "?" }})"
+        val args = accountByCalendar.keys.map(Long::toString).toTypedArray()
+        context.contentResolver.query(uri, columns, selection, args, "${CalendarContract.Instances.BEGIN} ASC")?.use { cursor ->
             while (cursor.moveToNext()) {
                 val account = accountByCalendar[cursor.getLong(1)] ?: continue
                 val eventStart = cursor.getLong(3)

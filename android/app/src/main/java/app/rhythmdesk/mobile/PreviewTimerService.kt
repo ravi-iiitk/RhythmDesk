@@ -9,6 +9,8 @@ import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import java.time.LocalTime
 import java.time.ZoneId
 import android.Manifest
@@ -30,6 +32,7 @@ class PreviewTimerService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lastTransitionNotice: String? = null
     private var nextWake: Long? = null
+    private var screenOffSince: Long? = null
     private fun updateWake(state: PhoneFlowState?, now: Long) {
         val candidate = PhoneWakeTimes.next(state, now)
         if (candidate != nextWake) { nextWake = candidate; ScheduleWake(this).refresh() }
@@ -45,19 +48,37 @@ class PreviewTimerService : Service() {
                 return
             }
             val optedIn = getSharedPreferences("phone_protection", MODE_PRIVATE).getBoolean("strict_breaks", false)
+            val idleSettings = PhoneSettings(this@PreviewTimerService)
+            val screenOn = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
             val permission = checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
             val planned = runCatching { PlannedPhoneAccess(this@PreviewTimerService).list(now).any { it.active(now) } }.getOrDefault(false)
-            val eventActive = planned || PhoneCalendarSnapshots.active(now, permission) || LaptopImportantTime.active(now, DeviceModeStore(this@PreviewTimerService).load() == DeviceMode.BOTH)
+            val eventActive = planned || PhoneCalendarSnapshots.active(now, permission, SelectedCalendarAccounts(this@PreviewTimerService).load()) || LaptopImportantTime.active(now, DeviceModeStore(this@PreviewTimerService).load() == DeviceMode.BOTH)
+            val idleAllowed = PhoneScreenOffPause.eligible(idleSettings.screenOffIdleEnabled(), DeviceModeStore(this@PreviewTimerService).load(), eventActive, screenOn)
+            if (!idleAllowed) screenOffSince = null
+            else if (screenOffSince == null) screenOffSince = SystemClock.elapsedRealtime()
+            if (!idleAllowed) current = PhoneTimerHold.release(current, "screen-off-idle", now)
             // Important Time suppresses blocking, not posture reminders. Release holds
             // persisted by older versions while retaining independent Discipline holds.
             current = PhoneImportantTimePolicy.releaseOldAccessHolds(current, now)
-            val updated = PhoneSessionCoordinator.advance(current, now, ZoneId.systemDefault())
+            val both = DeviceModeStore(this@PreviewTimerService).load() == DeviceMode.BOTH
+            val linked = LaptopLinkHolds.apply(current, LaptopImportantTime.timer(), LaptopDisciplineStore(this@PreviewTimerService).load(now), now, both, eventActive, optedIn)
+            var advanced = PhoneSessionCoordinator.advance(linked, now, ZoneId.systemDefault())
+            val offSince = screenOffSince
+            if (offSince != null && SystemClock.elapsedRealtime() - offSince >= idleSettings.screenOffIdleMinutes() * 60_000L && PhoneScreenOffPause.mayHold(advanced, optedIn)) {
+                advanced = PhoneTimerHold.acquire(advanced, "screen-off-idle", now)
+            }
+            val updated = LaptopTimerFollow.apply(advanced, LaptopImportantTime.timer(), now, both, eventActive, optedIn)
             if (updated != original) store.save(updated)
+            PhoneLogTransitions.completed(linked, advanced, now)?.let { event ->
+                runCatching { PhoneActivityLog(this@PreviewTimerService).record(event.category, event.text, linked.schedule.name, now) }
+                if (event.category == "Breaks" && !eventActive) notifyBreak(event.text, BREAK_END_CHANNEL, BREAK_END_NOTIFICATION_ID)
+            }
             if (optedIn && Settings.canDrawOverlays(this@PreviewTimerService) && DeviceModeStore(this@PreviewTimerService).load().phoneEnabled && !FocusProtectionService.running) {
-                val focus = ScheduledFocusWindows.active(LaptopConfiguration(this@PreviewTimerService).load(), updated.schedule.id, now, ZoneId.systemDefault(), DisciplineRuntimeStore(this@PreviewTimerService).dismissed(now))
+                val dismissed = DisciplineRuntimeStore(this@PreviewTimerService).dismissed(now)
+                val focus = ScheduledFocusWindows.activePhone(updated.schedule, now, ZoneId.systemDefault(), dismissed) ?: ScheduledFocusWindows.active(LaptopConfiguration(this@PreviewTimerService).load(), updated.schedule.id, now, ZoneId.systemDefault(), dismissed)
                 if (focus != null) try { startForegroundService(Intent(this@PreviewTimerService, FocusProtectionService::class.java)) } catch (_: RuntimeException) { }
             }
-            if ((original.origin == RunOrigin.SCHEDULED || isDefaultPreview(original)) && reconciliationProtected(original, optedIn) && !reconciliationProtected(updated, optedIn)) {
+            if (original.origin != RunOrigin.STANDALONE_REST && reconciliationProtected(original, optedIn) && !reconciliationProtected(updated, optedIn)) {
                 startService(Intent(this@PreviewTimerService, PreviewTimerService::class.java).setAction(RECONCILE))
             }
             if (updated.periodic.active != original.periodic.active || updated.index != original.index) runCatching {
@@ -65,8 +86,20 @@ class PreviewTimerService : Service() {
                 val label = when (updated.periodic.active) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> updated.schedule.megaName; else -> updated.current.displayLabel() }
                 val isBreak = updated.periodic.active != null || updated.current.kind == ActivityKind.SHORT_BREAK
                 log.record(if (isBreak) "Breaks" else "Activities", "$label started", updated.schedule.name, now)
+                if (isBreak && !eventActive) notifyBreak("$label started", BREAK_START_CHANNEL, BREAK_START_NOTIFICATION_ID)
             }
             updateWake(updated, now)
+            val water = PhoneSettings(this@PreviewTimerService)
+            if (water.waterEnabled()) {
+                val available = updated.origin != RunOrigin.STANDALONE_REST && updated.manualRest == null && updated.holdSince == null && !updated.paused && !FocusProtectionService.overlayShowing
+                if (original.holdSince != null && updated.holdSince == null) water.setWaterLast(now)
+                val last = water.waterLast()
+                if (last <= 0 || now < last) water.setWaterLast(now)
+                else if (WaterReminder.due(true, water.waterInterval(), last, now, available)) {
+                    water.setWaterLast(now)
+                    notifyWater()
+                }
+            }
             if (updated.holdSince == null && !updated.paused && updated.periodic.active == null &&
                 (updated.current.kind == ActivityKind.SIT_TO_STAND || updated.current.kind == ActivityKind.STAND_TO_SIT)) {
                 val key = "${updated.schedule.id}:${updated.index}:${updated.deadlineMs}"
@@ -85,10 +118,17 @@ class PreviewTimerService : Service() {
     }
     override fun onCreate() {
         super.onCreate()
+        LaptopImportantTime.restore(this)
         store = PhoneFlowStateStore(this)
+        durationUndo = null
+        dashboardUndo = null
+        durationReset = PhoneDurationResetStore(this).load()
         breakOverlay = StrictBreakOverlay(this)
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(CHANNEL, "Preview timer", NotificationManager.IMPORTANCE_LOW))
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(POSTURE_CHANNEL, "Posture reminders", NotificationManager.IMPORTANCE_DEFAULT))
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(WATER_CHANNEL, "Water reminders", NotificationManager.IMPORTANCE_DEFAULT))
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(BREAK_START_CHANNEL, "Break starts", NotificationManager.IMPORTANCE_DEFAULT))
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(BREAK_END_CHANNEL, "Break completions", NotificationManager.IMPORTANCE_DEFAULT))
         scope.launch {
             while (true) {
                 val now = System.currentTimeMillis()
@@ -102,6 +142,12 @@ class PreviewTimerService : Service() {
         scope.launch {
             while (true) {
                 withContext(Dispatchers.IO) { LaptopImportantTime.refresh(this@PreviewTimerService) }
+                val laptop = LaptopImportantTime.timer()
+                val current = store.load()
+                if (DeviceModeStore(this@PreviewTimerService).load() == DeviceMode.BOTH && ScheduleWake(this@PreviewTimerService).enabled() &&
+                    laptop != null && current?.schedule?.id != "laptop:${laptop.scheduleId}") {
+                    startService(Intent(this@PreviewTimerService, PreviewTimerService::class.java).setAction(RECONCILE))
+                }
                 delay(LaptopImportantTime.REFRESH_INTERVAL_MS)
             }
         }
@@ -123,12 +169,17 @@ class PreviewTimerService : Service() {
         // Never remove the ordinary escape route if Android has revoked overlay access.
         val protectionEnabled = getSharedPreferences("phone_protection", MODE_PRIVATE).getBoolean("strict_breaks", false) && Settings.canDrawOverlays(this)
         val actionNow = System.currentTimeMillis()
-        val actionState = store.load()?.let { PhoneSessionCoordinator.advance(it, actionNow, ZoneId.systemDefault()) }
-        val accessActive = PhoneCalendarSnapshots.active(actionNow, checkSelfPermission(android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED) ||
+        val accessActive = PhoneCalendarSnapshots.active(actionNow, checkSelfPermission(android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED, SelectedCalendarAccounts(this).load()) ||
             LaptopImportantTime.active(actionNow, DeviceModeStore(this).load() == DeviceMode.BOTH) ||
             runCatching { PlannedPhoneAccess(this).list(actionNow).any { it.active(actionNow) } }.getOrDefault(false)
-        val focusMode = if (protectionEnabled && !accessActive && DeviceModeStore(this).load().phoneEnabled)
-            ScheduledFocusWindows.active(LaptopConfiguration(this).load(), actionState?.schedule?.id, actionNow, ZoneId.systemDefault(), DisciplineRuntimeStore(this).dismissed(actionNow))?.mode else null
+        val recovered = store.load()?.let { LaptopLinkHolds.recover(it, LaptopImportantTime.timer(), LaptopDisciplineStore(this).load(actionNow), actionNow, DeviceModeStore(this).load() == DeviceMode.BOTH, accessActive, protectionEnabled) }
+        if (recovered != null) store.save(recovered)
+        val actionState = recovered?.let { PhoneSessionCoordinator.advance(it, actionNow, ZoneId.systemDefault()) }
+        val focusMode = if (!accessActive && DeviceModeStore(this).load().phoneEnabled) {
+            val manual = getSharedPreferences("manual_focus", MODE_PRIVATE).getLong("endsAt", 0) > actionNow
+            val scheduled = if (protectionEnabled) (ScheduledFocusWindows.activePhone(actionState?.schedule, actionNow, ZoneId.systemDefault(), DisciplineRuntimeStore(this).dismissed(actionNow)) ?: ScheduledFocusWindows.active(LaptopConfiguration(this).load(), actionState?.schedule?.id, actionNow, ZoneId.systemDefault(), DisciplineRuntimeStore(this).dismissed(actionNow)))?.mode else null
+            ScheduledFocusActions.effectiveMode(manual, scheduled, getSharedPreferences("manual_focus", MODE_PRIVATE).getString("mode", "strict") ?: "strict")
+        } else null
         val activeBreak = actionState?.let { it.periodic.active != null || it.current.kind == ActivityKind.SHORT_BREAK } == true
         if (!ScheduledFocusActions.allows(focusMode, action, activeBreak)) {
             if (actionState != null) startForeground(NOTIFICATION_ID, notification(actionState))
@@ -136,9 +187,9 @@ class PreviewTimerService : Service() {
         }
         if (action == STOP) {
             val active = store.load()?.let { PhoneSessionCoordinator.advance(it, System.currentTimeMillis(), ZoneId.systemDefault()) }
-            if (active == null || !PhoneProtectionPolicy.protected(active, protectionEnabled)) { if (active != null) { store.save(active); runCatching { PhoneActivityLog(this).record("Actions", "Phone timer stopped", active.schedule.name) } }; store.save(null); updateWake(null, System.currentTimeMillis()); stopSelf(); return START_NOT_STICKY }
+            if (active == null || !PhoneProtectionPolicy.protected(active, protectionEnabled)) { if (active != null) { store.save(active); runCatching { PhoneActivityLog(this).record("Actions", "Phone timer stopped", active.schedule.name) } }; durationUndo = null; durationReset = null; dashboardUndo = null; PhoneDurationResetStore(this).save(null); store.save(null); updateWake(null, System.currentTimeMillis()); stopSelf(); return START_NOT_STICKY }
         }
-        if (action == RECONCILE) startForeground(NOTIFICATION_ID, Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle("Checking phone schedule").setOngoing(true).build())
+        if (action == RECONCILE || action == RECONCILE_LAPTOP) startForeground(NOTIFICATION_ID, Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle("Checking phone schedule").setOngoing(true).build())
         val now = System.currentTimeMillis()
         val zone = ZoneId.systemDefault()
         var current = store.load()
@@ -149,15 +200,18 @@ class PreviewTimerService : Service() {
             val runtime = DisciplineRuntimeStore(this)
             val discipline = runtime.enabled() && DisciplineWindows.active(DisciplineStore(this).load(), now, zone, runtime.dismissed(now)) != null
             if (!discipline) {
-                val result = PhoneManualRestActions.standalone(intent?.getIntExtra(MINUTES, 0) ?: 0, action == START_STRICT_REST, now, protectionEnabled, zone)
+                val result = PhoneManualRestActions.standalone(intent?.getIntExtra(MINUTES, 0) ?: 0, action == START_STRICT_REST, now, protectionEnabled, zone, intent?.getStringExtra(REST_NAME) ?: "Rest")
                 if (result is PhoneFlowResult.Applied) { current = result.state; standaloneStarted = true }
             }
         }
-        if (action == RECONCILE && current?.manualRest == null && (current == null || !reconciliationProtected(current, protectionEnabled))) {
+        val disciplineRuntime = DisciplineRuntimeStore(this)
+        val disciplineActiveForReconciliation = disciplineRuntime.enabled() && DeviceModeStore(this).load().phoneEnabled &&
+            DisciplineWindows.active(DisciplineStore(this).load(), now, zone, disciplineRuntime.dismissed(now)) != null
+        if ((action == RECONCILE || action == RECONCILE_LAPTOP) && focusMode == null && !disciplineActiveForReconciliation && current?.manualRest == null && (current == null || !reconciliationProtected(current, protectionEnabled))) {
             val schedules = LaptopConfiguration(this).timerSchedules(ScheduleStore(this).load())
             val wake = ScheduleWake(this)
             val existing = current?.let { CurrentRun(it.schedule.id, it.origin, isDefaultPreview(it)) }
-            when (val transition = ScheduleReconciliation.decide(schedules, existing, wake.enabled() && wake.canSchedule(), now, zone, DeviceModeStore(this).load())) {
+            when (val transition = ScheduleReconciliation.decide(schedules, existing, wake.enabled() && wake.canSchedule(), now, zone, DeviceModeStore(this).load(), LaptopImportantTime.timer(), accessActive)) {
                 is ScheduleTransition.Start -> current = schedules.firstOrNull { it.id == transition.scheduleId }?.let { store.start(it, now, zone).copy(origin = RunOrigin.SCHEDULED) }
                 ScheduleTransition.Stop -> { store.save(null); current = null }
                 ScheduleTransition.Keep -> Unit
@@ -168,6 +222,16 @@ class PreviewTimerService : Service() {
             if (schedule != null && current?.manualRest == null && (current == null || !reconciliationProtected(PhoneSessionCoordinator.advance(current, now, zone), protectionEnabled))) current = store.start(schedule, now, zone)
         } else if (action == START && current == null) {
             if (DeviceModeStore(this).load().phoneEnabled) current = store.start(defaultSchedule("Preview flow", LocalTime.of(9, 0), LocalTime.of(17, 0), (0..6).toSet()), now, zone)
+        }
+        if (current == null && action == RECONCILE && DeviceModeStore(this).load() == DeviceMode.BOTH && ScheduleWake(this).enabled() && ScheduleWake(this).canSchedule()) {
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    LaptopImportantTime.refresh(this@PreviewTimerService)
+                    runCatching { LaptopConfiguration(this@PreviewTimerService).refresh(PairingVault(this@PreviewTimerService)) }
+                }
+                startService(Intent(this@PreviewTimerService, PreviewTimerService::class.java).setAction(RECONCILE_LAPTOP))
+            }
+            return START_STICKY
         }
         if (current == null) { stopSelf(); return START_NOT_STICKY }
         val runtime = DisciplineRuntimeStore(this)
@@ -181,7 +245,7 @@ class PreviewTimerService : Service() {
         if (action == RELEASE_DISCIPLINE) current = PhoneTimerHold.release(current, "discipline", now)
         val beforeAction = current
         current = when (action) {
-            START_REST, START_STRICT_REST -> if (standaloneStarted) current else when (val result = PhoneManualRestActions.start(current, intent?.getIntExtra(MINUTES, 0) ?: 0, action == START_STRICT_REST, now, protectionEnabled)) {
+            START_REST, START_STRICT_REST -> if (standaloneStarted) current else when (val result = PhoneManualRestActions.start(current, intent?.getIntExtra(MINUTES, 0) ?: 0, action == START_STRICT_REST, now, protectionEnabled, intent?.getStringExtra(REST_NAME) ?: "Rest")) {
                 is PhoneFlowResult.Applied -> result.state
                 is PhoneFlowResult.Denied -> result.state
             }
@@ -191,11 +255,32 @@ class PreviewTimerService : Service() {
             }
             PAUSE -> if (current.periodic.active == null && current.holdSince == null && !PhoneProtectionPolicy.protected(current, protectionEnabled)) PhoneFlowEngine.pause(current, now, zone) else current
             RESUME -> if (current.periodic.active == null && current.holdSince == null) PhoneFlowEngine.resume(current, now, zone) else current
+            START_NEXT -> if (current.waitingForNext && current.paused && current.periodic.active == null && current.holdSince == null) PhoneFlowEngine.resume(current, now, zone) else current
             RESET_SESSION -> when (val result = PhoneDashboardActions.resetSession(current, now, protectionEnabled)) {
                 is PhoneFlowResult.Applied -> result.state
                 is PhoneFlowResult.Denied -> result.state
             }
             RESET_LIMITS -> when (val result = PhoneDashboardActions.resetLimits(current, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                is PhoneFlowResult.Denied -> result.state
+            }
+            RESET_COUNTERS -> when (val result = PhoneDashboardActions.resetCounters(current, now, zone, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                is PhoneFlowResult.Denied -> result.state
+            }
+            APPLY_FLOW_ORDER -> when (val result = PhoneDashboardActions.applyFlowOrder(current, ScheduleStore(this).load().firstOrNull { it.id == beforeAction.schedule.id }, now, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                is PhoneFlowResult.Denied -> result.state
+            }
+            SHUFFLE_FLOW, REVERSE_FLOW -> when (val result = PhoneDashboardActions.reorderFlow(current, action == REVERSE_FLOW, now, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                is PhoneFlowResult.Denied -> result.state
+            }
+            START_PENDING -> when (val result = PhoneDashboardActions.startPending(current, now, zone, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                is PhoneFlowResult.Denied -> result.state
+            }
+            START_AD_HOC_BREAK -> when (val result = PhoneDashboardActions.startAdHocBreak(current, intent?.getIntExtra(MINUTES, 0) ?: 0, now, zone, protectionEnabled)) {
                 is PhoneFlowResult.Applied -> result.state
                 is PhoneFlowResult.Denied -> result.state
             }
@@ -228,20 +313,46 @@ class PreviewTimerService : Service() {
                 is PhoneFlowResult.Applied -> result.state
                 is PhoneFlowResult.Denied -> result.state
             }
+            UNDO_DURATION -> when (val result = durationUndo?.apply(current, now, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                else -> current
+            }
+            RESET_DURATION -> when (val result = durationReset?.apply(current, now, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                else -> current
+            }
+            UNDO_ACTION -> when (val result = dashboardUndo?.apply(current, now, protectionEnabled)) {
+                is PhoneFlowResult.Applied -> result.state
+                else -> current
+            }
             FINISH_BREAK -> if (current.holdSince != null) current else when (val result = PeriodicBreakController.finish(current.periodic, current.schedule, now)) {
                 is PeriodicBreakResult.Applied -> PhoneSessionCoordinator.resumeFlowAfterBreak(current, result.state, now, zone)
                 is PeriodicBreakResult.Denied -> current
             }
             else -> current
         }
+        if (current != beforeAction && (action == EXTEND || action == REDUCE)) {
+            durationUndo = PhoneDurationUndo.capture(beforeAction, current)
+            val previous = durationReset
+            val priorDeadline = if (previous?.periodicKind != null) beforeAction.periodic.endAt else beforeAction.deadlineMs
+            val nextDeadline = if (previous?.periodicKind != null) current.periodic.endAt else current.deadlineMs
+            durationReset = if (previous != null && previous.scheduleId == beforeAction.schedule.id && previous.index == beforeAction.index && previous.periodicKind == beforeAction.periodic.active && previous.afterDeadline == priorDeadline && nextDeadline != null) previous.copy(afterDeadline = nextDeadline, afterRemaining = current.remainingMs) else durationUndo
+            PhoneDurationResetStore(this).save(durationReset)
+        } else if (action != null && action !in setOf(START, RECONCILE, RECONCILE_LAPTOP) && action != EXTEND && action != REDUCE) { durationUndo = null; durationReset = null; PhoneDurationResetStore(this).save(null) }
+        val undoable = mapOf(RESTART to "restart", SKIP to if (beforeAction.periodic.active != null || beforeAction.periodic.pending != null || beforeAction.pendingShort != null || beforeAction.current.kind == ActivityKind.SHORT_BREAK) "break skip" else "skip", POSTPONE to "break postponement", START_PENDING to "start postponed break", RESET_SESSION to "session reset", RESET_LIMITS to "limit reset", RESET_COUNTERS to "counter reset", APPLY_FLOW_ORDER to "flow order", SHUFFLE_FLOW to "flow order", REVERSE_FLOW to "flow order")
+        if (action != null && action in undoable && current != beforeAction) dashboardUndo = PhoneDashboardUndo.capture(undoable.getValue(action), beforeAction, current, now, protectionEnabled)
+        else if (action != null && action !in setOf(START, RECONCILE, RECONCILE_LAPTOP)) dashboardUndo = null
         if (current.origin == RunOrigin.STANDALONE_REST && current.manualRest == null) {
             store.save(null); breakOverlay.hide(); updateWake(null, now)
             startService(Intent(this, PreviewTimerService::class.java).setAction(RECONCILE))
             return START_NOT_STICKY
         }
-        if (current.origin != RunOrigin.STANDALONE_REST && (originalRun == null || originalRun.schedule.id != current.schedule.id)) runCatching { PhoneActivityLog(this).record("Activities", "Schedule started: ${current.current.displayLabel()}", current.schedule.name, now) }
+        if (current.origin != RunOrigin.STANDALONE_REST && (originalRun == null || originalRun.schedule.id != current.schedule.id)) {
+            PhoneSettings(this).setWaterLast(now)
+            runCatching { PhoneActivityLog(this).record("Activities", "Schedule started: ${current.current.displayLabel()}", current.schedule.name, now) }
+        }
         if (current != beforeAction) {
-            val label = when (action) { PAUSE -> "Paused timer"; RESUME -> "Resumed timer"; RESTART -> "Restarted activity"; SKIP -> "Skipped activity or break"; POSTPONE -> "Postponed break"; POSTPONE_TRANSITION -> "Postponed transition"; EXTEND -> "Extended duration"; REDUCE -> "Reduced duration"; FINISH_BREAK -> "Ended break"; RESET_SESSION -> "Reset session"; RESET_LIMITS -> "Reset daily limits"; else -> null }
+            val label = when (action) { PAUSE -> "Paused timer"; RESUME -> "Resumed timer"; START_NEXT -> "Started next activity"; RESTART -> "Restarted activity"; SKIP -> "Skipped activity or break"; POSTPONE -> "Postponed break"; POSTPONE_TRANSITION -> "Postponed transition"; EXTEND -> "Extended duration"; REDUCE -> "Reduced duration"; FINISH_BREAK -> "Ended break early"; RESET_SESSION -> "Reset session"; RESET_LIMITS -> "Reset daily limits"; RESET_COUNTERS -> "Reset counters and limits"; UNDO_ACTION, UNDO_DURATION -> "Undid dashboard action"; RESET_DURATION -> "Reset duration"; SHUFFLE_FLOW -> "Shuffled flow"; REVERSE_FLOW -> "Reversed flow"; APPLY_FLOW_ORDER -> "Applied flow order"; START_AD_HOC_BREAK -> "Started a break"; START_PENDING -> "Started postponed break"; START_REST, START_STRICT_REST -> "Started rest"; FINISH_REST -> "Ended rest"; else -> null }
             if (label != null) runCatching { PhoneActivityLog(this).record("Actions", label, current.schedule.name, now) }
         }
         store.save(current)
@@ -252,7 +363,7 @@ class PreviewTimerService : Service() {
         return START_STICKY
     }
     override fun onDestroy() { handler.removeCallbacks(tick); scope.cancel(); breakOverlay.hide(); super.onDestroy() }
-    internal fun emergencyStopPreview() { store.save(null); updateWake(null, System.currentTimeMillis()); stopSelf() }
+    internal fun emergencyStopPreview() { durationUndo = null; durationReset = null; dashboardUndo = null; PhoneDurationResetStore(this).save(null); store.save(null); updateWake(null, System.currentTimeMillis()); stopSelf() }
     override fun onBind(intent: Intent?): IBinder? = null
     private fun notifyPosture(state: PhoneFlowState, importantTime: Boolean) {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -262,14 +373,24 @@ class PreviewTimerService : Service() {
             .setContentIntent(open).setAutoCancel(true).build()
         try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(POSTURE_NOTIFICATION_ID, reminder) } catch (_: SecurityException) { }
     }
+    private fun notifyWater() {
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val reminder = Notification.Builder(this, WATER_CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Time to drink water").setContentText("Take a moment to hydrate.").setContentIntent(open).setAutoCancel(true).setTimeoutAfter(PhoneSettings(this).waterDismissSeconds() * 1000L).build()
+        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(WATER_NOTIFICATION_ID, reminder) } catch (_: SecurityException) { }
+    }
+    private fun notifyBreak(text: String, channel: String, id: Int) {
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val reminder = Notification.Builder(this, channel).setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle(text).setContentText("Your phone schedule has changed.").setContentIntent(open).setAutoCancel(true).build()
+        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(id, reminder) } catch (_: SecurityException) { }
+    }
     private fun notification(state: PhoneFlowState): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val effectiveNow = state.holdSince ?: System.currentTimeMillis()
         val remaining = (state.manualRest?.endAt?.let { (it - System.currentTimeMillis()).coerceAtLeast(0) } ?: state.periodic.endAt?.let { (it - effectiveNow).coerceAtLeast(0) } ?: PhoneFlowEngine.remaining(state, effectiveNow)) / 1000
         val label = if (state.manualRest != null) "Rest" else when (state.periodic.active) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> state.schedule.megaName; else -> state.current.displayLabel() }
         return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("Preview: $label")
-            .setContentText(if (state.manualRest != null) "%02d:%02d remaining".format(remaining / 60, remaining % 60) else if (state.holdSince != null) "Held for Discipline" else if (state.paused && state.periodic.active == null) "Paused" else "%02d:%02d remaining".format(remaining / 60, remaining % 60))
+            .setContentTitle(if (isDefaultPreview(state)) "Preview: $label" else label)
+            .setContentText(if (state.manualRest != null) "%02d:%02d remaining".format(remaining / 60, remaining % 60) else if (LaptopLinkHolds.DISCIPLINE in state.holdOwners) "On hold for laptop Discipline" else if (LaptopLinkHolds.OFFLINE in state.holdOwners) "Laptop disconnected · timer on hold" else if ("laptop-pause" in state.holdOwners) "Paused with laptop" else if ("screen-off-idle" in state.holdOwners) "Paused while screen is off" else if (state.holdSince != null) "Held for Discipline" else if (state.paused && state.periodic.active == null) "Paused" else "%02d:%02d remaining".format(remaining / 60, remaining % 60))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build()
     }
     companion object {
@@ -278,6 +399,7 @@ class PreviewTimerService : Service() {
         const val FINISH_REST = "app.rhythmdesk.mobile.preview.FINISH_REST"
         const val START = "app.rhythmdesk.mobile.preview.START"
         const val RECONCILE = "app.rhythmdesk.mobile.preview.RECONCILE"
+        private const val RECONCILE_LAPTOP = "app.rhythmdesk.mobile.preview.RECONCILE_LAPTOP"
         const val START_FLOW = "app.rhythmdesk.mobile.preview.START_FLOW"
         const val SCHEDULE_ID = "schedule_id"
         const val STOP = "app.rhythmdesk.mobile.preview.STOP"
@@ -285,21 +407,44 @@ class PreviewTimerService : Service() {
         const val RESUME = "app.rhythmdesk.mobile.preview.RESUME"
         const val RESET_SESSION = "app.rhythmdesk.mobile.preview.RESET_SESSION"
         const val RESET_LIMITS = "app.rhythmdesk.mobile.preview.RESET_LIMITS"
+        const val RESET_COUNTERS = "app.rhythmdesk.mobile.preview.RESET_COUNTERS"
+        const val APPLY_FLOW_ORDER = "app.rhythmdesk.mobile.preview.APPLY_FLOW_ORDER"
+        const val START_PENDING = "app.rhythmdesk.mobile.preview.START_PENDING"
+        const val SHUFFLE_FLOW = "app.rhythmdesk.mobile.preview.SHUFFLE_FLOW"
+        const val REVERSE_FLOW = "app.rhythmdesk.mobile.preview.REVERSE_FLOW"
+        const val START_NEXT = "app.rhythmdesk.mobile.preview.START_NEXT"
+        const val START_AD_HOC_BREAK = "app.rhythmdesk.mobile.preview.START_AD_HOC_BREAK"
         const val RESTART = "app.rhythmdesk.mobile.preview.RESTART"
         const val SKIP = "app.rhythmdesk.mobile.preview.SKIP"
         const val POSTPONE = "app.rhythmdesk.mobile.preview.POSTPONE"
         const val POSTPONE_TRANSITION = "app.rhythmdesk.mobile.preview.POSTPONE_TRANSITION"
         const val REDUCE = "app.rhythmdesk.mobile.preview.REDUCE"
         const val EXTEND = "app.rhythmdesk.mobile.preview.EXTEND"
+        const val UNDO_DURATION = "app.rhythmdesk.mobile.preview.UNDO_DURATION"
+        const val RESET_DURATION = "app.rhythmdesk.mobile.preview.RESET_DURATION"
+        const val UNDO_ACTION = "app.rhythmdesk.mobile.preview.UNDO_ACTION"
+        @Volatile var durationUndo: PhoneDurationUndo? = null
+            private set
+        @Volatile var durationReset: PhoneDurationUndo? = null
+            private set
+        @Volatile var dashboardUndo: PhoneDashboardUndo? = null
+            private set
         const val FINISH_BREAK = "app.rhythmdesk.mobile.preview.FINISH_BREAK"
         const val HOLD_IMPORTANT = "app.rhythmdesk.mobile.preview.HOLD_IMPORTANT"
         const val RELEASE_IMPORTANT = "app.rhythmdesk.mobile.preview.RELEASE_IMPORTANT"
         const val HOLD_DISCIPLINE = "app.rhythmdesk.mobile.preview.HOLD_DISCIPLINE"
         const val RELEASE_DISCIPLINE = "app.rhythmdesk.mobile.preview.RELEASE_DISCIPLINE"
         const val MINUTES = "minutes"
+        const val REST_NAME = "rest_name"
         private const val CHANNEL = "preview_timer"
         private const val POSTURE_CHANNEL = "posture_reminders"
+        private const val WATER_CHANNEL = "water_reminders"
+        private const val BREAK_START_CHANNEL = "break_starts"
+        private const val BREAK_END_CHANNEL = "break_completions"
+        private const val BREAK_START_NOTIFICATION_ID = 1105
+        private const val BREAK_END_NOTIFICATION_ID = 1106
         private const val NOTIFICATION_ID = 1001
         private const val POSTURE_NOTIFICATION_ID = 1003
+        private const val WATER_NOTIFICATION_ID = 1004
     }
 }

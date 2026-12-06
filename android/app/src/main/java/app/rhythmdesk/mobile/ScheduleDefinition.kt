@@ -41,6 +41,7 @@ data class ScheduleDefinition(
     val autoStartNext: Boolean,
     val sitToStandStrict: Boolean? = null,
     val standToSitStrict: Boolean? = null,
+    val focusSessions: List<DisciplineRule> = emptyList(),
 ) {
     init {
         require(id.isNotBlank() && name.isNotBlank() && name.length <= 120 && start != end && days.all { it in 0..6 })
@@ -48,6 +49,7 @@ data class ScheduleDefinition(
         require(minimumBreakGapMinutes >= 0 && transitionMaxPostpones >= 0 && transitionPostponeMinutes.all { it > 0 })
         require(mode != ScheduleMode.FLOW_BASED || steps.isNotEmpty())
         require(steps.map { it.id }.toSet().size == steps.size)
+        require(focusSessions.map { it.id }.toSet().size == focusSessions.size)
     }
     fun schedule(): WorkSchedule = WorkSchedule(id, name, days, start, end, priority, createdAt, enabled)
     fun transitionStrict(kind: ActivityKind): Boolean = when (kind) {

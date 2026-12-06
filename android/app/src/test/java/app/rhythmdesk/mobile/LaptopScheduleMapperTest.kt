@@ -63,5 +63,7 @@ class LaptopScheduleMapperTest {
         assertEquals(ActivityKind.STAND, PhoneFlowEngine.advance(phoneRun, 1000 + 1140_000, java.time.ZoneOffset.UTC).current.kind)
         val local = copied.copy(id = "phone-own", name = "Phone schedule")
         assertEquals(listOf("phone-own", "laptop:abc"), ScheduleCatalog.forTimer(listOf(local), snapshot, true).map { it.id })
+        assertTrue(ScheduleCatalog.forTimer(listOf(local), null, false).isEmpty())
+        assertEquals(listOf("phone-own"), ScheduleCatalog.forTimer(listOf(local), null, true).map { it.id })
     }
 }

@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LaptopImportantTimeTest {
+    @Test fun parsesAuthenticatedTimerAndRejectsIncompleteOldStatus() {
+        val response = org.json.JSONObject().put("scheduleId", "work").put("phase", "sit").put("remainingMs", 12_000)
+            .put("paused", false).put("waitingNext", true).put("flowStepIndex", 0).put("phaseStartedAt", 100)
+            .put("flowStepId", "sit").put("flowStepDurationSeconds", 60)
+        val snapshot = LaptopImportantTime.parseTimer(response, 500)!!
+        assertEquals("work", snapshot.scheduleId)
+        assertTrue(snapshot.paused)
+        assertEquals("sit", snapshot.flowStepId)
+        assertEquals(100, snapshot.phaseStartedAt)
+        assertNull(LaptopImportantTime.parseTimer(org.json.JSONObject().put("phase", "sit"), 500))
+    }
     @Test fun onlyCurrentPairedAccessIsHonoredAndOlderResponsesCannotRestoreIt() {
         val now = 1_000_000L
         LaptopImportantTime.accept(100, now + 60_000, now)

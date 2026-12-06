@@ -41,6 +41,7 @@ class FocusProtectionService : Service() {
     private var endsAt = 0L
     private var discipline: DisciplineWindow? = null
     private var scheduledFocus: ScheduledFocusWindow? = null
+    private var manualFocusActive = false
     private var challenge: EmergencyChallenge? = null
     private var challengeStartedAt = 0L
     private var challengeCountdown: TextView? = null
@@ -52,7 +53,7 @@ class FocusProtectionService : Service() {
             val now = System.currentTimeMillis()
             if (!resolveProtection(now) || !Settings.canDrawOverlays(this@FocusProtectionService)) { stopProtection(); return }
             val permitted = checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
-            val eventActive = PhoneCalendarSnapshots.active(now, permitted) || LaptopImportantTime.active(now, DeviceModeStore(this@FocusProtectionService).load() == DeviceMode.BOTH) || runCatching { PlannedPhoneAccess(this@FocusProtectionService).list(now).any { it.active(now) } }.getOrDefault(false)
+            val eventActive = PhoneCalendarSnapshots.active(now, permitted, SelectedCalendarAccounts(this@FocusProtectionService).load()) || LaptopImportantTime.active(now, DeviceModeStore(this@FocusProtectionService).load() == DeviceMode.BOTH) || runCatching { PlannedPhoneAccess(this@FocusProtectionService).list(now).any { it.active(now) } }.getOrDefault(false)
             val flow = runCatching { PhoneFlowStateStore(this@FocusProtectionService).load() }.getOrNull()
             if (flow != null && "important-time" in flow.holdOwners) sendTimerHold("important-time", false)
             // A commitment temporarily releases the Discipline hold as well: the phone
@@ -74,6 +75,7 @@ class FocusProtectionService : Service() {
     }
     override fun onCreate() {
         super.onCreate()
+        LaptopImportantTime.restore(this)
         running = true
         windows = getSystemService(WINDOW_SERVICE) as WindowManager
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(CHANNEL, "Focus protection", NotificationManager.IMPORTANCE_LOW))
@@ -102,7 +104,9 @@ class FocusProtectionService : Service() {
         if (focusEnd <= now && intent?.action == START) {
             val minutes = intent.getIntExtra(MINUTES, 0)
             if (minutes !in 1..240) { stopProtection(); return START_NOT_STICKY }
-            if (!prefs.edit().putLong("endsAt", now + minutes * 60_000L).commit()) { stopProtection(); return START_NOT_STICKY }
+            val mode = if (intent.getStringExtra(MODE) == "semi-strict") "semi-strict" else "strict"
+            if (!prefs.edit().putLong("endsAt", now + minutes * 60_000L).putString("mode", mode).commit()) { stopProtection(); return START_NOT_STICKY }
+            ScheduleWake(this).refresh()
         }
         if (!resolveProtection(now) || !Settings.canDrawOverlays(this)) { stopProtection(); return START_NOT_STICKY }
         if (view == null && !attach()) { stopProtection(); return START_NOT_STICKY }
@@ -112,9 +116,10 @@ class FocusProtectionService : Service() {
     private fun resolveProtection(now: Long): Boolean {
         val runtime = DisciplineRuntimeStore(this)
         discipline = if (runtime.enabled() && DeviceModeStore(this).load().phoneEnabled) DisciplineWindows.active(DisciplineStore(this).load(), now, ZoneId.systemDefault(), runtime.dismissed(now)) else null
-        val phoneScheduleId = if (DeviceModeStore(this).load().phoneEnabled) runCatching { PhoneFlowStateStore(this).load()?.schedule?.id }.getOrNull() else null
-        scheduledFocus = ScheduledFocusWindows.active(LaptopConfiguration(this).load(), phoneScheduleId, now, ZoneId.systemDefault(), runtime.dismissed(now))
+        val phoneSchedule = if (DeviceModeStore(this).load().phoneEnabled) runCatching { PhoneFlowStateStore(this).load()?.schedule }.getOrNull() else null
+        scheduledFocus = ScheduledFocusWindows.activePhone(phoneSchedule, now, ZoneId.systemDefault(), runtime.dismissed(now)) ?: ScheduledFocusWindows.active(LaptopConfiguration(this).load(), phoneSchedule?.id, now, ZoneId.systemDefault(), runtime.dismissed(now))
         val focusEnd = getSharedPreferences("manual_focus", MODE_PRIVATE).getLong("endsAt", 0)
+        manualFocusActive = focusEnd > now
         endsAt = discipline?.end ?: if (focusEnd > now) focusEnd else scheduledFocus?.window?.end ?: 0L
         return discipline != null || focusEnd > now || scheduledFocus != null
     }
@@ -132,13 +137,13 @@ class FocusProtectionService : Service() {
         root.removeAllViews()
         if (!challengeVisible) {
             val seconds = ((endsAt - System.currentTimeMillis()).coerceAtLeast(0) + 999) / 1000
-            root.addView(text(if (discipline != null) "Discipline · ${discipline!!.rule.name}" else scheduledFocus?.let { "Focus · ${it.window.rule.name}" } ?: "Phone Focus", 26f))
+            root.addView(text(if (discipline != null) "Discipline · ${discipline!!.rule.name}" else if (manualFocusActive) "Phone Focus" else scheduledFocus?.let { "Focus · ${it.window.rule.name}" } ?: "Phone Focus", 26f))
             root.addView(text(String.format(Locale.US, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60), 40f))
             root.addView(text("Experimental overlay. Android may allow system navigation and calls.", 15f))
             val flow = runCatching { PhoneFlowStateStore(this).load() }.getOrNull()
             if (flow != null && discipline == null) {
                 val kind = flow.periodic.active
-                val focusMode = scheduledFocus?.mode
+                val focusMode = ScheduledFocusActions.effectiveMode(manualFocusActive, scheduledFocus?.mode, getSharedPreferences("manual_focus", MODE_PRIVATE).getString("mode", "strict") ?: "strict")
                 val activeBreak = kind != null || flow.current.kind == ActivityKind.SHORT_BREAK
                 fun allowed(action: String) = ScheduledFocusActions.allows(focusMode, action, activeBreak)
                 val label = when (kind) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> flow.schedule.megaName; else -> flow.current.displayLabel() }
@@ -225,23 +230,23 @@ class FocusProtectionService : Service() {
         val now = System.currentTimeMillis()
         DisciplineRuntimeStore(this).dismissCurrent(DisciplineStore(this).load(), now, ZoneId.systemDefault())
         val runtime = DisciplineRuntimeStore(this)
-        val phoneScheduleId = runCatching { PhoneFlowStateStore(this).load()?.schedule?.id }.getOrNull()
+        val phoneSchedule = runCatching { PhoneFlowStateStore(this).load()?.schedule }.getOrNull()
         while (true) {
-            val window = ScheduledFocusWindows.active(LaptopConfiguration(this).load(), phoneScheduleId, now, ZoneId.systemDefault(), runtime.dismissed(now)) ?: break
+            val window = ScheduledFocusWindows.activePhone(phoneSchedule, now, ZoneId.systemDefault(), runtime.dismissed(now)) ?: ScheduledFocusWindows.active(LaptopConfiguration(this).load(), phoneSchedule?.id, now, ZoneId.systemDefault(), runtime.dismissed(now)) ?: break
             runtime.dismiss(window.window, now)
         }
-        getSharedPreferences("manual_focus", MODE_PRIVATE).edit().remove("endsAt").commit()
+        getSharedPreferences("manual_focus", MODE_PRIVATE).edit().remove("endsAt").remove("mode").commit()
         ScheduleWake(this).refresh()
         stopProtection()
     }
     private fun stopProtection() {
         val now = System.currentTimeMillis()
         val prefs = getSharedPreferences("manual_focus", MODE_PRIVATE)
-        if (prefs.getLong("endsAt", 0) <= now) prefs.edit().remove("endsAt").apply()
+        if (prefs.getLong("endsAt", 0) <= now) prefs.edit().remove("endsAt").remove("mode").apply()
         sendTimerHold("important-time", false); sendTimerHold("discipline", false); stopSelf()
     }
     private fun detach() { view?.let { try { windows.removeView(it) } catch (_: RuntimeException) { } }; view = null; overlayShowing = false; challengeCountdown = null }
     override fun onDestroy() { running = false; handler.removeCallbacks(tick); scope.cancel(); detach(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
-    companion object { const val START = "app.rhythmdesk.mobile.FOCUS_START"; const val MINUTES = "minutes"; private const val CHANNEL = "phone_focus"; private const val ID = 1002; @Volatile var overlayShowing = false; private set; @Volatile var running = false; private set }
+    companion object { const val START = "app.rhythmdesk.mobile.FOCUS_START"; const val MINUTES = "minutes"; const val MODE = "mode"; private const val CHANNEL = "phone_focus"; private const val ID = 1002; @Volatile var overlayShowing = false; private set; @Volatile var running = false; private set }
 }

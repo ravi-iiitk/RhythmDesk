@@ -35,7 +35,10 @@ class LaptopConfiguration(context: Context) {
         }
         val extend = values("extendOptions")
         val reduce = values("preponeOptions")
-        settings.syncDurations(extend, reduce)
+        val waterEnabled = if (durations.has("waterReminderEnabled") && durations.has("waterReminderIntervalMinutes")) durations.getBoolean("waterReminderEnabled") else null
+        val waterInterval = if (waterEnabled != null) durations.getInt("waterReminderIntervalMinutes") else null
+        val waterDismiss = if (durations.has("waterReminderAutoDismissSeconds")) durations.getInt("waterReminderAutoDismissSeconds") else null
+        settings.syncDurations(extend, reduce, waterEnabled, waterInterval, waterDismiss)
         check(preferences.edit().putString("snapshot", value.toString()).putLong("updatedAt", System.currentTimeMillis()).commit())
         value
     }
@@ -65,6 +68,11 @@ object LaptopConfigurationValidator {
             require(array.length() in 1..60)
             for (i in 0 until array.length()) require(array.getInt(i) in 1..60)
         }
+        if (settings.has("waterReminderEnabled") || settings.has("waterReminderIntervalMinutes")) {
+            require(settings.has("waterReminderEnabled") && settings.has("waterReminderIntervalMinutes"))
+            require(settings.get("waterReminderEnabled") is Boolean && settings.getInt("waterReminderIntervalMinutes") in 5..60)
+        }
+        if (settings.has("waterReminderAutoDismissSeconds")) require(settings.getInt("waterReminderAutoDismissSeconds") in 10..120)
         return data
     }
 }
@@ -99,7 +107,7 @@ fun LaptopSchedulesPanel(context: Context, onSynced: () -> Unit, allowPhoneStart
         androidx.compose.material3.Surface(color = PanelRaised, shape = androidx.compose.material3.MaterialTheme.shapes.large, modifier = androidx.compose.ui.Modifier.fillMaxWidth()) {
             androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.padding(16.dp), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                 androidx.compose.material3.Text("Laptop schedules", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
-                androidx.compose.material3.Text("Laptop schedules run on the phone's own timer. Enable automatic starts below to follow their scheduled days and times, or start one now.", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                androidx.compose.material3.Text("In Both mode, automatic starts follow the active laptop schedule, even if a different phone schedule was started manually. Protected phone reminders finish first. The phone continues during Important Time and pauses when the laptop disconnects.", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 if (updatedAt > 0) androidx.compose.material3.Text("Last synced: ${java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(updatedAt))}", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 androidx.compose.material3.Text("Checks for changes every five minutes while this screen is open.", color = SoftText, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
                 androidx.compose.material3.OutlinedButton(enabled = paired && !loading, onClick = { refresh() }) { androidx.compose.material3.Text(if (loading) "Syncing…" else "Sync from laptop") }

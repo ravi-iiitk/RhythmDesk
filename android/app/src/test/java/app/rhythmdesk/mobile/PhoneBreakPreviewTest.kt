@@ -19,4 +19,10 @@ class PhoneBreakPreviewTest {
         assertNull(PhoneBreakPreview.nextShortMs(state.copy(periodic = PeriodicBreakState(active = BreakKind.LONG, endAt = 300_000)), 0))
         assertNull(PhoneBreakPreview.nextShortMs(state.copy(index = 4), 0))
     }
+    @Test fun ruleBasedEstimateUsesCountedWorkAndHonorsDisabledBreaks() {
+        val rules = schedule.copy(mode = ScheduleMode.RULE_BASED, shortBreak = schedule.shortBreak.copy(enabled = true, intervalMinutes = 30))
+        val state = PhoneFlowEngine.start(rules, 0, zone).copy(periodic = PeriodicBreakState(progress = BreakProgressState(workMs = 12 * 60_000L, lastShortMs = 2 * 60_000L)))
+        assertEquals(20 * 60_000L, PhoneBreakPreview.nextShortMs(state, 0))
+        assertNull(PhoneBreakPreview.nextShortMs(state.copy(schedule = rules.copy(shortBreak = rules.shortBreak.copy(enabled = false))), 0))
+    }
 }

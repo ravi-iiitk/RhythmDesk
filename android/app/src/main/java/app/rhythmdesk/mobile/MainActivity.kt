@@ -31,9 +31,10 @@ class MainActivity : ComponentActivity() {
         val modeStore = DeviceModeStore(this)
         val wake = ScheduleWake(this)
         val disciplineRuntime = DisciplineRuntimeStore(this)
-        fun command(action: String, minutes: Int = 0) {
+        fun command(action: String, minutes: Int = 0, name: String? = null) {
             val intent = Intent(this, PreviewTimerService::class.java).setAction(action)
             if (minutes > 0) intent.putExtra(PreviewTimerService.MINUTES, minutes)
+            if (name != null) intent.putExtra(PreviewTimerService.REST_NAME, name)
             startForegroundService(intent)
         }
         // On reopening after the OS stopped the service, reconcile the saved deadline.
@@ -105,22 +106,29 @@ class MainActivity : ComponentActivity() {
                                 }
                                 Text("Experimental phone Focus", style = MaterialTheme.typography.titleMedium)
                                 var focusMinutes by remember { mutableIntStateOf(30) }
+                                var focusMode by remember { mutableStateOf("strict") }
                                 Text("Choose a duration. The overlay has a 20-question emergency exit. Android may still allow system navigation and calls. This has not been tested on a phone.", style = MaterialTheme.typography.bodySmall)
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     listOf(15, 30, 60, 90).forEach { minutes ->
                                         FilterChip(selected = focusMinutes == minutes, onClick = { focusMinutes = minutes }, label = { Text("${minutes}m") })
                                     }
                                 }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf("strict", "semi-strict").forEach { option -> FilterChip(selected = focusMode == option, onClick = { focusMode = option }, label = { Text(if (option == "strict") "Strict" else "Semi-strict") }) }
+                                }
+                                Text(if (focusMode == "strict") "Break skip and postponement are blocked during Focus." else "Configured break skip and postponement remain available during Focus.", style = MaterialTheme.typography.bodySmall)
                                 Button(enabled = mode.phoneEnabled, onClick = {
                                     if (!Settings.canDrawOverlays(this@MainActivity)) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                                    else startForegroundService(Intent(this@MainActivity, FocusProtectionService::class.java).setAction(FocusProtectionService.START).putExtra(FocusProtectionService.MINUTES, focusMinutes))
+                                    else startForegroundService(Intent(this@MainActivity, FocusProtectionService::class.java).setAction(FocusProtectionService.START).putExtra(FocusProtectionService.MINUTES, focusMinutes).putExtra(FocusProtectionService.MODE, focusMode))
                                 }) { Text(if (!Settings.canDrawOverlays(this@MainActivity)) "Allow phone overlay" else "Start $focusMinutes-minute Focus preview") }
                                 Text("Experimental strict break and transition overlays", style = MaterialTheme.typography.titleMedium)
                                 Text("During timed busy events and planned commitments, the blocking screen is hidden while the posture timer keeps running. Android may allow system navigation and calls. Not yet tested on a phone.", style = MaterialTheme.typography.bodySmall)
-                                Button(enabled = mode.phoneEnabled || strictBreakOverlay, onClick = {
+                                val activeProtectionRequired = state?.let { it.manualRest?.strict == true || ScheduleCatalog.needsProtection(it.schedule) } == true || FocusProtectionService.overlayShowing
+                                Button(enabled = (mode.phoneEnabled || strictBreakOverlay) && (!strictBreakOverlay || !activeProtectionRequired), onClick = {
                                     if (!strictBreakOverlay && !Settings.canDrawOverlays(this@MainActivity)) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                                     else { strictBreakOverlay = !strictBreakOverlay; getSharedPreferences("phone_protection", MODE_PRIVATE).edit().putBoolean("strict_breaks", strictBreakOverlay).apply(); wake.refresh(); if (wake.enabled() && wake.canSchedule()) command(PreviewTimerService.RECONCILE) }
                                 }) { Text(if (strictBreakOverlay) "Disable strict overlays" else if (!Settings.canDrawOverlays(this@MainActivity)) "Allow strict overlays" else "Enable strict overlays") }
+                                if (strictBreakOverlay && activeProtectionRequired) Text("Stop the current schedule or protected rest before disabling overlays.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                             }
                             "Discipline" -> Column(Modifier.weight(1f)) {
                                 DisciplineEditor(DisciplineStore(this@MainActivity), automaticSettings = {
@@ -167,7 +175,7 @@ class MainActivity : ComponentActivity() {
                                 page = "Preview"
                                 }
                             }
-                            else -> HomeDashboard(state, now, mode, strictBreakOverlay && Settings.canDrawOverlays(this@MainActivity), onCommand = { action, minutes -> command(action, minutes) }, onNavigate = { page = it }, onStart = {
+                            else -> HomeDashboard(state, now, mode, strictBreakOverlay && Settings.canDrawOverlays(this@MainActivity), onCommand = { action, minutes -> command(action, minutes) }, onRest = { action, minutes, name -> command(action, minutes, name) }, onNavigate = { page = it }, onStart = {
                                 if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
                                 command(PreviewTimerService.START)
                             })

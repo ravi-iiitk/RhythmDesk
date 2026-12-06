@@ -1,6 +1,12 @@
 package app.rhythmdesk.mobile
 
 import androidx.compose.foundation.BorderStroke
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -25,41 +31,45 @@ import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectionEnabled: Boolean, onCommand: (String, Int) -> Unit, onNavigate: (String) -> Unit, onStart: () -> Unit) {
+fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectionEnabled: Boolean, onCommand: (String, Int) -> Unit, onRest: (String, Int, String) -> Unit, onNavigate: (String) -> Unit, onStart: () -> Unit) {
     val context = LocalContext.current
     val phoneSettings = remember { PhoneSettings(context) }
+    var voiceResult by remember { mutableStateOf<String?>(null) }
+    var voiceCommand by remember { mutableStateOf<PhoneVoiceCommand?>(null) }
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val spoken = if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() else null
+        if (spoken != null) { voiceResult = spoken; voiceCommand = PhoneVoiceParser.parse(spoken) }
+    }
+    if (voiceResult != null) AlertDialog(onDismissRequest = { voiceResult = null; voiceCommand = null }, title = { Text("Voice command") }, text = { Text(if (voiceCommand == null) "Heard: $voiceResult\nTry ‘pause’, ‘skip’, ‘extend 5 minutes’ or ‘take a break 5 minutes’." else "Heard: $voiceResult\nApply this to the phone timer? Timer and strict-mode rules still apply.") }, confirmButton = { if (voiceCommand != null) TextButton(onClick = { voiceCommand?.let { onCommand(it.action, it.minutes) }; voiceResult = null; voiceCommand = null }) { Text("Apply") } }, dismissButton = { TextButton(onClick = { voiceResult = null; voiceCommand = null }) { Text("Close") } })
     val extendOptions = phoneSettings.durations(PhoneSettings.EXTEND, PhoneSettings.DEFAULT_EXTEND).sorted()
     val reduceOptions = phoneSettings.durations(PhoneSettings.REDUCE, PhoneSettings.DEFAULT_REDUCE).sorted()
     var reorderAction by remember { mutableStateOf<String?>(null) }
-    var reorderMessage by remember { mutableStateOf<String?>(null) }
     if (reorderAction != null && state != null) AlertDialog(
         onDismissRequest = { reorderAction = null },
         title = { Text(if (reorderAction == "shuffle") "Switch flow order?" else "Reverse flow order?") },
-        text = { Text("The saved schedule will change. Your current session keeps its existing order; the new order is used the next time this schedule starts.") },
+        text = { Text("The current phone session starts the new order, keeping break progress and daily limits. Your saved schedule stays unchanged.") },
         confirmButton = { TextButton(onClick = {
             val action = reorderAction
             reorderAction = null
-            try {
-                val store = ScheduleStore(context)
-                val saved = store.load().firstOrNull { it.id == state.schedule.id }
-                val steps = saved?.let { if (action == "shuffle") PhoneFlowOrder.shuffle(it.steps) else PhoneFlowOrder.reverse(it.steps) }
-                if (saved == null || steps == null) reorderMessage = "This schedule cannot be reordered. It may have changed or been removed."
-                else { store.upsert(saved.copy(steps = steps)); reorderMessage = "Saved for the next session. Your current session is unchanged." }
-            } catch (_: Exception) { reorderMessage = "Could not save the flow order. Please try again." }
-        }) { Text("Save order") } },
+            onCommand(if (action == "shuffle") PreviewTimerService.SHUFFLE_FLOW else PreviewTimerService.REVERSE_FLOW, 0)
+        }) { Text("Apply order") } },
         dismissButton = { TextButton(onClick = { reorderAction = null }) { Text("Cancel") } },
     )
     var restMinutes by remember { mutableStateOf("15") }
+    var restName by remember { mutableStateOf("Rest") }
+    var quickBreakMinutes by remember { mutableStateOf("") }
     var strictRest by remember { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
     var confirmResetSession by remember { mutableStateOf(false) }
     var confirmResetLimits by remember { mutableStateOf(false) }
-    if (confirmResetSession) AlertDialog(onDismissRequest = { confirmResetSession = false }, title = { Text("Reset session?") }, text = { Text("Return to the first activity. Counted work, break progress and daily limits stay as they are.") }, confirmButton = { TextButton(onClick = { confirmResetSession = false; onCommand(PreviewTimerService.RESET_SESSION, 0) }) { Text("Reset session") } }, dismissButton = { TextButton(onClick = { confirmResetSession = false }) { Text("Cancel") } })
+    var confirmResetCounters by remember { mutableStateOf(false) }
+    if (confirmResetSession) AlertDialog(onDismissRequest = { confirmResetSession = false }, title = { Text("Reset session?") }, text = { Text("Start the first activity and reset progress toward breaks. Today's counts and limits stay as they are.") }, confirmButton = { TextButton(onClick = { confirmResetSession = false; onCommand(PreviewTimerService.RESET_SESSION, 0) }) { Text("Reset session") } }, dismissButton = { TextButton(onClick = { confirmResetSession = false }) { Text("Cancel") } })
     if (confirmResetLimits) AlertDialog(onDismissRequest = { confirmResetLimits = false }, title = { Text("Reset daily limits?") }, text = { Text("Skip and postponement usage returns to zero for this run. Counted work and break progress stay as they are.") }, confirmButton = { TextButton(onClick = { confirmResetLimits = false; onCommand(PreviewTimerService.RESET_LIMITS, 0) }) { Text("Reset limits") } }, dismissButton = { TextButton(onClick = { confirmResetLimits = false }) { Text("Cancel") } })
+    if (confirmResetCounters) AlertDialog(onDismissRequest = { confirmResetCounters = false }, title = { Text("Reset counters and limits?") }, text = { Text("Today's work and break counts, progress toward breaks, and skip and postponement limits will be reset. You can undo this briefly while the same activity continues.") }, confirmButton = { TextButton(onClick = { confirmResetCounters = false; onCommand(PreviewTimerService.RESET_COUNTERS, 0) }) { Text("Reset counters") } }, dismissButton = { TextButton(onClick = { confirmResetCounters = false }) { Text("Cancel") } })
     var showControls by remember(state?.current?.kind, state?.periodic?.active, state?.pendingShort, state?.periodic?.pending) {
         mutableStateOf(state != null && (state.current.kind == ActivityKind.SIT_TO_STAND || state.current.kind == ActivityKind.STAND_TO_SIT || state.current.kind == ActivityKind.SHORT_BREAK || state.periodic.active != null || state.pendingShort != null || state.periodic.pending != null))
     }
-    if (confirmStop) AlertDialog(onDismissRequest = { confirmStop = false }, title = { Text("Stop phone timer?") }, text = { Text("Your current phone activity will end.") }, confirmButton = { TextButton(onClick = { confirmStop = false; onCommand(PreviewTimerService.STOP, 0) }) { Text("Stop timer") } }, dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel") } })
+    if (confirmStop) AlertDialog(onDismissRequest = { confirmStop = false }, title = { Text("Stop phone timer?") }, text = { Text(if (mode == DeviceMode.BOTH && ScheduleWake(context).enabled()) "Your current phone activity will end. Automatic starts can start the laptop schedule again; turn them off in Schedules if you want it to stay stopped." else "Your current phone activity will end.") }, confirmButton = { TextButton(onClick = { confirmStop = false; onCommand(PreviewTimerService.STOP, 0) }) { Text("Stop timer") } }, dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel") } })
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -68,7 +78,34 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
             }
             Surface(onClick = { onNavigate("Devices") }, shape = RoundedCornerShape(50), color = PanelRaised) { Text(mode.label, Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium, color = SoftText) }
         }
+        if (mode == DeviceMode.BOTH) {
+            val laptopStatus = LaptopImportantTime.status()
+            val fresh = laptopStatus != null && laptopStatus.connected && now >= laptopStatus.receivedAt && now - laptopStatus.receivedAt <= 25_000
+            val label = when {
+                !fresh -> "Laptop disconnected"
+                laptopStatus?.discipline != null -> "Laptop Discipline: ${laptopStatus.discipline}"
+                laptopStatus?.focus != null -> "Laptop Focus: ${laptopStatus.focus}"
+                laptopStatus?.phase == "idle" -> "Laptop connected · no active schedule"
+                laptopStatus?.paused == true -> "Laptop connected · paused"
+                else -> "Laptop connected · schedule running"
+            }
+            Surface(onClick = { onNavigate("Laptop") }, color = PanelRaised, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, Outline)) {
+                Text(label, Modifier.fillMaxWidth().padding(14.dp), style = MaterialTheme.typography.bodyMedium, color = if (fresh) Mint else SoftText)
+            }
+        }
+        if (state != null && mode.phoneEnabled) OutlinedButton(onClick = {
+            try { voiceLauncher.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_PROMPT, "Say a phone timer command")) }
+            catch (_: ActivityNotFoundException) { voiceResult = "Speech recognition is unavailable on this phone."; voiceCommand = null }
+        }) { Text("Voice command") }
+        if (state != null && mode.phoneEnabled) Text("Uses your phone's speech service; commands require confirmation and follow your timer rules.", style = MaterialTheme.typography.bodySmall, color = SoftText)
         if (state == null) {
+            val laptopDiscipline = if (mode == DeviceMode.BOTH) LaptopDisciplineStore(context).load(now) else null
+            if (laptopDiscipline != null) Surface(color = PanelRaised, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, Outline)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("Laptop Discipline: ${laptopDiscipline.name}", style = MaterialTheme.typography.titleMedium)
+                    Text("No phone schedule is running. Laptop Discipline ends at ${java.time.Instant.ofEpochMilli(laptopDiscipline.endsAt).atZone(ZoneId.systemDefault()).toLocalTime().withSecond(0).withNano(0)}.", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                }
+            }
             Surface(shape = RoundedCornerShape(24.dp), color = Panel, border = BorderStroke(1.dp, Outline)) {
                 Column(Modifier.fillMaxWidth().padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("A LITTLE MOVEMENT GOES A LONG WAY", style = MaterialTheme.typography.labelSmall, color = Mint, letterSpacing = 1.sp)
@@ -87,9 +124,10 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                     Text("Take time away even when no schedule is running.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("Bio" to 2, "Quick" to 5, "Dinner" to 30, "Lunch" to 60, "2 hours" to 120).forEach { (name, minutes) ->
-                            AssistChip(onClick = { restMinutes = minutes.toString() }, label = { Text("$name · ${minutes}m") })
+                            AssistChip(onClick = { restMinutes = minutes.toString(); restName = name }, label = { Text("$name · ${minutes}m") })
                         }
                     }
+                    OutlinedTextField(value = restName, onValueChange = { restName = it.take(80) }, label = { Text("Rest name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = restMinutes, onValueChange = { restMinutes = it.filter(Char::isDigit).take(3) }, label = { Text("Duration in minutes") }, singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = strictRest, onCheckedChange = { strictRest = it }, enabled = protectionEnabled)
@@ -99,7 +137,7 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                     val minutes = restMinutes.toIntOrNull() ?: 0
                     val disciplineRuntime = DisciplineRuntimeStore(context)
                     val disciplineActive = disciplineRuntime.enabled() && DisciplineWindows.active(DisciplineStore(context).load(), now, ZoneId.systemDefault(), disciplineRuntime.dismissed(now)) != null
-                    Button(onClick = { onCommand(if (strictRest) PreviewTimerService.START_STRICT_REST else PreviewTimerService.START_REST, minutes) }, enabled = mode.phoneEnabled && !disciplineActive && minutes in 1..720 && (!strictRest || protectionEnabled), modifier = Modifier.fillMaxWidth()) { Text("Start rest") }
+                    Button(onClick = { onRest(if (strictRest) PreviewTimerService.START_STRICT_REST else PreviewTimerService.START_REST, minutes, restName) }, enabled = mode.phoneEnabled && !disciplineActive && minutes in 1..720 && (!strictRest || protectionEnabled), modifier = Modifier.fillMaxWidth()) { Text("Start rest") }
                     if (disciplineActive) Text("Rest is unavailable while Discipline is active.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                     else if (!mode.phoneEnabled) Text("Choose a phone mode to start a rest on this device.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                     else if (minutes !in 1..720) Text("Choose a duration from 1 to 720 minutes.", style = MaterialTheme.typography.bodySmall, color = SoftText)
@@ -107,7 +145,7 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
             }
         } else {
             val kind = state.periodic.active
-            val title = if (state.manualRest != null) "Rest" else when (kind) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> state.schedule.megaName; else -> state.current.displayLabel() }
+            val title = if (state.manualRest != null) state.manualRest.name else when (kind) { BreakKind.SHORT -> "Short break"; BreakKind.LONG -> "Long break"; BreakKind.MEGA -> state.schedule.megaName; else -> state.current.displayLabel() }
             val effectiveNow = state.holdSince ?: now
             val remaining = (state.manualRest?.endAt?.let { (it - now).coerceAtLeast(0) } ?: state.periodic.endAt?.let { (it - effectiveNow).coerceAtLeast(0) } ?: PhoneFlowEngine.remaining(state, effectiveNow))
             val seconds = (remaining + 999) / 1000
@@ -123,7 +161,24 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                     val clock = if (seconds >= 3600) String.format(Locale.US, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
                     Text(clock, fontSize = 48.sp, lineHeight = 52.sp, fontWeight = FontWeight.SemiBold, color = Mint)
                     if (state.manualRest == null) LinearProgressIndicator(progress = { 1f - fraction }, modifier = Modifier.fillMaxWidth().height(7.dp), color = Mint, trackColor = Outline)
-                    Text(if (state.manualRest != null) "Rest time remaining" else if (state.holdSince != null) "On hold for Discipline" else if (kind != null) "Break time remaining" else "Time remaining", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                    val laptopDiscipline = LaptopDisciplineStore(context).load(now)
+                    Text(if (state.manualRest != null) "Rest time remaining" else if (LaptopLinkHolds.DISCIPLINE in state.holdOwners) "On hold for laptop Discipline: ${laptopDiscipline?.name ?: "Discipline"}" else if (LaptopLinkHolds.OFFLINE in state.holdOwners) "On hold until the laptop reconnects" else if ("laptop-pause" in state.holdOwners) "Paused with laptop" else if ("screen-off-idle" in state.holdOwners) "Paused while screen is off" else if (state.holdSince != null) "On hold for Discipline" else if (kind != null) "Break time remaining" else "Time remaining", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                    if (mode == DeviceMode.BOTH && state.schedule.id.startsWith("laptop:")) {
+                        val laptop = LaptopImportantTime.timer()
+                        val permission = context.checkSelfPermission(android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        val important = LaptopImportantTime.active(now, true) || PhoneCalendarSnapshots.active(now, permission, SelectedCalendarAccounts(context).load()) ||
+                            runCatching { PlannedPhoneAccess(context).list(now).any { it.active(now) } }.getOrDefault(false)
+                        val text = when {
+                            important -> "Important Time · phone posture reminders continue"
+                            LaptopLinkHolds.DISCIPLINE in state.holdOwners -> "Laptop Discipline · ${laptopDiscipline?.name ?: "active"}"
+                            laptop == null || now < laptop.receivedAt || now - laptop.receivedAt > 25_000 -> "Laptop unavailable · phone pauses after protected reminders"
+                            laptop.flowStale -> "Laptop schedule changed · phone pauses until it can reconnect"
+                            state.schedule.id != "laptop:${laptop.scheduleId}" -> "Laptop on another schedule · waiting to switch"
+                            state.holdSince != null && "laptop-pause" in state.holdOwners -> "Paused with laptop"
+                            else -> "Laptop linked · phone keeps its own protected reminders"
+                        }
+                        Text(text, style = MaterialTheme.typography.bodySmall, color = SoftText)
+                    }
                     if (kind == null && state.holdSince == null && state.pendingShort == null && state.periodic.pending == null) {
                         val next = state.shortReturn?.index ?: (state.index + 1) % state.schedule.steps.size
                         Text("Next in your flow: ${state.schedule.steps[next].displayLabel()}", color = SoftText, style = MaterialTheme.typography.bodySmall)
@@ -132,7 +187,7 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                         val canPause = state.paused || !PhoneProtectionPolicy.protected(state, protectionEnabled)
                         if (kind == null) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { onCommand(if (state.paused) PreviewTimerService.RESUME else PreviewTimerService.PAUSE, 0) }, enabled = canPause, modifier = Modifier.weight(1f).height(48.dp)) { Text(if (state.paused) "Resume" else "Pause") }
+                                Button(onClick = { onCommand(if (state.waitingForNext) PreviewTimerService.START_NEXT else if (state.paused) PreviewTimerService.RESUME else PreviewTimerService.PAUSE, 0) }, enabled = canPause, modifier = Modifier.weight(1f).height(48.dp)) { Text(if (state.waitingForNext) "Start next" else if (state.paused) "Resume" else "Pause") }
                                 OutlinedButton(onClick = { onCommand(PreviewTimerService.RESTART, 0) }, enabled = !(state.current.kind == ActivityKind.SHORT_BREAK && state.schedule.shortBreak.strict), modifier = Modifier.weight(1f).height(48.dp)) { Text("Restart") }
                             }
                         } else {
@@ -179,7 +234,10 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                         Text(when {
                             state.current.kind == ActivityKind.SHORT_BREAK && state.periodic.active == null -> "Short break · in progress"
                             state.pendingShort != null -> "Short break · postponed"
+                            shortEstimate != null && state.schedule.mode == ScheduleMode.RULE_BASED -> "Short break · after about ${(shortEstimate + 59_999) / 60_000} more min of counted time"
                             shortEstimate != null -> "Short break · about ${(shortEstimate + 59_999) / 60_000} min away"
+                            state.schedule.mode == ScheduleMode.RULE_BASED && !state.schedule.shortBreak.enabled -> "Short break · off"
+                            state.schedule.mode == ScheduleMode.RULE_BASED -> "Short break · estimate unavailable while paused or held"
                             else -> "Short break · in your flow"
                         }, style = MaterialTheme.typography.bodyMedium)
                     }
@@ -230,7 +288,21 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                             Text("Reduce", style = MaterialTheme.typography.bodySmall, color = SoftText)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { reduceOptions.forEach { minutes -> AssistChip(onClick = { onCommand(PreviewTimerService.REDUCE, minutes) }, enabled = PhoneDurationActions.reduce(state, minutes, now) is PhoneFlowResult.Applied, label = { Text("−${minutes} min") }) } }
                         }
+                        if (PreviewTimerService.durationUndo?.apply(state, now, protectionEnabled) is PhoneFlowResult.Applied) {
+                            OutlinedButton(onClick = { onCommand(PreviewTimerService.UNDO_DURATION, 0) }) { Text("Undo duration change") }
+                        }
+                        if (PreviewTimerService.durationReset?.apply(state, now, protectionEnabled) is PhoneFlowResult.Applied && PreviewTimerService.durationReset != PreviewTimerService.durationUndo) {
+                            OutlinedButton(onClick = { onCommand(PreviewTimerService.RESET_DURATION, 0) }) { Text("Reset duration") }
+                        }
+                        PreviewTimerService.dashboardUndo?.let { undo ->
+                            if (undo.apply(state, now, protectionEnabled) is PhoneFlowResult.Applied) OutlinedButton(onClick = { onCommand(PreviewTimerService.UNDO_ACTION, 0) }) { Text("Undo ${undo.label}") }
+                        }
                         val pending = state.periodic.pending
+                        if (pending != null || state.pendingShort != null) {
+                            val canStartPending = PhoneDashboardActions.startPending(state, now, ZoneId.systemDefault(), protectionEnabled) is PhoneFlowResult.Applied
+                            OutlinedButton(onClick = { onCommand(PreviewTimerService.START_PENDING, 0) }, enabled = canStartPending) { Text("Take postponed break now") }
+                            if (!canStartPending) Text("Finish the current activity or minimum break gap first.", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                        }
                         if (kind == null && pending != null) {
                             val options = state.schedule.breakFor(pending)
                             val usage = state.periodic.usageFor(pending)
@@ -258,13 +330,26 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                         val canReset = PhoneDashboardActions.resetSession(state, now, protectionEnabled) is PhoneFlowResult.Applied
                         HorizontalDivider(color = Outline)
                         Text("Session", style = MaterialTheme.typography.labelLarge, color = SoftText)
+                        if (PhoneDashboardActions.startAdHocBreak(state, 2, now, ZoneId.systemDefault(), protectionEnabled) is PhoneFlowResult.Applied) {
+                            Text("Take a short break now", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                            val shortMinutes = state.schedule.shortBreak.durationMinutes
+                            val longMinutes = state.schedule.longBreak.durationMinutes
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Short" to shortMinutes, "Long" to longMinutes, "10 min" to 10, "20 min" to 20).filter { it.second in 1..60 }.forEach { (label, minutes) -> AssistChip(onClick = { onCommand(PreviewTimerService.START_AD_HOC_BREAK, minutes) }, label = { Text("$label · ${minutes}m") }) } }
+                            OutlinedTextField(value = quickBreakMinutes, onValueChange = { quickBreakMinutes = it.filter(Char::isDigit).take(2) }, label = { Text("Custom break minutes (1–60)") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                            val customMinutes = quickBreakMinutes.toIntOrNull() ?: 0
+                            OutlinedButton(onClick = { onCommand(PreviewTimerService.START_AD_HOC_BREAK, customMinutes) }, enabled = customMinutes in 1..60) { Text("Start custom break") }
+                        }
                         val savedSchedule = ScheduleStore(context).load().firstOrNull { it.id == state.schedule.id && it.mode == ScheduleMode.FLOW_BASED }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { reorderAction = "shuffle" }, enabled = canReset && savedSchedule?.let { PhoneFlowOrder.shuffle(it.steps) != null } == true, modifier = Modifier.weight(1f)) { Text("Shuffle") }
-                            OutlinedButton(onClick = { reorderAction = "reverse" }, enabled = canReset && savedSchedule?.let { PhoneFlowOrder.reverse(it.steps) != null } == true, modifier = Modifier.weight(1f)) { Text("Reverse") }
+                            OutlinedButton(onClick = { reorderAction = "shuffle" }, enabled = canReset && state.schedule.mode == ScheduleMode.FLOW_BASED && PhoneFlowOrder.shuffle(state.schedule.steps) != null, modifier = Modifier.weight(1f)) { Text("Shuffle") }
+                            OutlinedButton(onClick = { reorderAction = "reverse" }, enabled = canReset && state.schedule.mode == ScheduleMode.FLOW_BASED && PhoneFlowOrder.reverse(state.schedule.steps) != null, modifier = Modifier.weight(1f)) { Text("Reverse") }
                         }
-                        Text("Changes apply the next time this schedule starts.", style = MaterialTheme.typography.bodySmall, color = SoftText)
-                        reorderMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Mint) }
+                        OutlinedButton(onClick = { confirmResetCounters = true }, enabled = canReset) { Text("Reset counters & limits") }
+                        Text("Flow order changes apply to this phone session.", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                        if (PhoneDashboardActions.applyFlowOrder(state, savedSchedule, now, protectionEnabled) is PhoneFlowResult.Applied) {
+                            OutlinedButton(onClick = { onCommand(PreviewTimerService.APPLY_FLOW_ORDER, 0) }) { Text("Apply new order now") }
+                            Text("Starts the new order while keeping break progress and daily limits.", color = SoftText, style = MaterialTheme.typography.bodySmall)
+                        }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { confirmResetSession = true }, enabled = canReset, modifier = Modifier.weight(1f)) { Text("Reset session") }
                             OutlinedButton(onClick = { confirmResetLimits = true }, enabled = canReset, modifier = Modifier.weight(1f)) { Text("Reset limits") }
@@ -293,9 +378,10 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                         Text("Pause the current activity without resetting break progress.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("Bio" to 2, "Quick" to 5, "Dinner" to 30, "Lunch" to 60, "2 hours" to 120).forEach { (name, minutes) ->
-                                AssistChip(onClick = { restMinutes = minutes.toString() }, label = { Text("$name · ${minutes}m") })
+                                AssistChip(onClick = { restMinutes = minutes.toString(); restName = name }, label = { Text("$name · ${minutes}m") })
                             }
                         }
+                        OutlinedTextField(value = restName, onValueChange = { restName = it.take(80) }, label = { Text("Rest name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(value = restMinutes, onValueChange = { restMinutes = it.filter(Char::isDigit).take(3) }, label = { Text("Duration in minutes") }, singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = strictRest, onCheckedChange = { strictRest = it }, enabled = protectionEnabled)
@@ -304,7 +390,7 @@ fun HomeDashboard(state: PhoneFlowState?, now: Long, mode: DeviceMode, protectio
                         if (!protectionEnabled) Text("Enable strict overlays in Device mode to use strict rest.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                         val minutes = restMinutes.toIntOrNull() ?: 0
                         val allowed = PhoneManualRestActions.start(state, minutes, strictRest, now, protectionEnabled) is PhoneFlowResult.Applied
-                        Button(onClick = { onCommand(if (strictRest) PreviewTimerService.START_STRICT_REST else PreviewTimerService.START_REST, minutes) }, enabled = allowed, modifier = Modifier.fillMaxWidth()) { Text("Start rest") }
+                        Button(onClick = { onRest(if (strictRest) PreviewTimerService.START_STRICT_REST else PreviewTimerService.START_REST, minutes, restName) }, enabled = allowed, modifier = Modifier.fillMaxWidth()) { Text("Start rest") }
                         if (!allowed) Text("Choose 1–720 minutes and resolve any active or pending break first.", style = MaterialTheme.typography.bodySmall, color = SoftText)
                     }
                 }

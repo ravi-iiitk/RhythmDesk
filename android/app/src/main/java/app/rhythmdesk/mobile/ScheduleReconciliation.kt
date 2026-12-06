@@ -18,14 +18,24 @@ fun reconciliationProtected(state: PhoneFlowState, protectionEnabled: Boolean): 
 fun isDefaultPreview(state: PhoneFlowState): Boolean = state.origin == RunOrigin.MANUAL && state.schedule.name == "Preview flow" &&
     state.schedule.steps.map { it.id } == listOf("sit", "stand-up", "stand", "sit-down", "short-break")
 
-/** A manual preview is never silently replaced or stopped by a schedule boundary. */
+/** In Both mode an authenticated active laptop schedule takes precedence when automatic starts are enabled. */
 object ScheduleReconciliation {
-    fun decide(schedules: List<ScheduleDefinition>, run: CurrentRun?, automatic: Boolean, now: Long, zone: ZoneId, mode: DeviceMode = DeviceMode.PHONE_ONLY): ScheduleTransition {
+    fun decide(schedules: List<ScheduleDefinition>, run: CurrentRun?, automatic: Boolean, now: Long, zone: ZoneId, mode: DeviceMode = DeviceMode.PHONE_ONLY, laptop: LaptopTimerSnapshot? = null, important: Boolean = false): ScheduleTransition {
         if (!mode.phoneEnabled) return ScheduleTransition.Keep
+        if (run?.origin == RunOrigin.STANDALONE_REST) return ScheduleTransition.Keep
+        if (automatic && mode == DeviceMode.BOTH && !important && laptop != null && !laptop.flowStale &&
+            now >= laptop.receivedAt && now - laptop.receivedAt <= 25_000 && laptop.remainingMs in 1..86_400_000 &&
+            laptop.phase in setOf("sit", "stand", "sit-to-stand-transition", "stand-to-sit-transition", "short-break", "long-break", "mega-break", "custom")) {
+            val laptopId = "laptop:${laptop.scheduleId}"
+            if (schedules.any { it.id == laptopId && it.steps.isNotEmpty() }) {
+                return if (run?.scheduleId == laptopId) ScheduleTransition.Keep else ScheduleTransition.Start(laptopId)
+            }
+        }
+        if (important && run != null) return ScheduleTransition.Keep
         if (run?.origin == RunOrigin.STANDALONE_REST || run?.origin == RunOrigin.MANUAL && !run.defaultPreview) return ScheduleTransition.Keep
         if (!automatic) return if (run == null || run.defaultPreview) ScheduleTransition.Keep else ScheduleTransition.Stop
         val winner = WorkScheduleResolver.resolve(schedules.map { it.schedule() }, now, zone)
-        val selected = winner?.takeIf { found -> schedules.any { it.id == found.id && (it.mode == ScheduleMode.FLOW_BASED || it.mode == ScheduleMode.RULE_BASED && it.id.startsWith("laptop:") && it.steps.isNotEmpty()) } }
+        val selected = winner?.takeIf { found -> schedules.any { it.id == found.id && it.steps.isNotEmpty() } }
         return when {
             selected == null && run != null && !run.defaultPreview -> ScheduleTransition.Stop
             selected == null -> ScheduleTransition.Keep

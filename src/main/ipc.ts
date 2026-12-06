@@ -49,6 +49,29 @@ export function registerIpcHandlers(calendarReady: Promise<void> = Promise.resol
   const challenges = new Map<number, { questions: EmergencyMathQuestion[]; index: number; expiresAt: number }>();
   const remoteHost = new RemoteHost(app.getPath('userData'), remoteTimerActions(timerEngine, () => getRestBlockService().isDisciplineActive(), { pause: () => pauseTimer(), resume: () => resumeTimer() }, () => importantInterruption.get()?.endsAt ?? null, () => {
     return remoteConfiguration(configService.getSchedules(), configService.getGeneralSettings());
+  }, () => {
+    const rest = getRestBlockService().getState();
+    return rest.isActive && rest.kind === 'discipline' && rest.endsAt ? { name: rest.name, endsAt: rest.endsAt } : null;
+  }, () => {
+    const scheduled = getFocusSessionService();
+    const session = scheduled.getActiveSession();
+    const office = getOfficeFocusLockService().getState();
+    const state = timerEngine.getState();
+    if (session) {
+      const remaining = scheduled.getTimeUntilEndMs();
+      return { name: session.name, mode: session.mode ?? null, endsAt: remaining === null ? null : Date.now() + remaining };
+    }
+    if (office.isActive) return { name: office.label, mode: office.focusSessionMode ?? null, endsAt: office.startedAt ? office.startedAt + office.durationMs : null };
+    if (state.isFocusSessionActive) return { name: 'Focus', mode: null, endsAt: state.focusSessionEndsAt };
+    if (isFocusLockdownActive()) return { name: 'Focus', mode: null, endsAt: null };
+    return null;
+  }, (minutes, mode) => {
+    if (getRestBlockService().isActive() || isFocusLockdownActive() || getFocusSessionService().isActive() || timerEngine.getState().isFocusSessionActive || getOfficeFocusLockService().isActive()) return false;
+    return getOfficeFocusLockService().start('Focus Session', minutes, mode === 'strict', mode);
+  }, {
+    status: () => { const value = getRestBlockService().getState(); return value.isActive && value.kind !== 'discipline' ? { name: value.name, strict: value.isStrictMode, remainingMs: value.remainingMs } : null; },
+    start: (name, minutes, strict) => { const service = getRestBlockService(); if (service.isActive() || isFocusLockdownActive() || getFocusSessionService().isActive() || timerEngine.getState().isFocusSessionActive || getOfficeFocusLockService().isActive()) return false; return service.start(name, minutes, strict); },
+    stop: () => getRestBlockService().stop(),
   }));
   const ensureRemoteSettings = (senderId: number) => {
     if (getMainWindow()?.webContents.id !== senderId || isFocusLockdownActive() || getRestBlockService().isStrictDisciplineActive() || (getOverlayWindow()?.isVisible() && isOverlayStrict())) throw new Error('Open laptop pairing from Settings outside a strict session.');

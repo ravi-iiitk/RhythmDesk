@@ -30,6 +30,9 @@ export function remoteConfiguration(schedules: Schedule[], settings: GeneralSett
     settings: {
       extendOptions: durationOptions(settings.extendOptions, DEFAULT_GENERAL_SETTINGS.extendOptions),
       preponeOptions: durationOptions(settings.preponeOptions, DEFAULT_GENERAL_SETTINGS.preponeOptions),
+      waterReminderEnabled: typeof settings.waterReminderEnabled === 'boolean' ? settings.waterReminderEnabled : DEFAULT_GENERAL_SETTINGS.waterReminderEnabled,
+      waterReminderIntervalMinutes: Number.isSafeInteger(settings.waterReminderIntervalMinutes) && settings.waterReminderIntervalMinutes >= 5 && settings.waterReminderIntervalMinutes <= 60 ? settings.waterReminderIntervalMinutes : DEFAULT_GENERAL_SETTINGS.waterReminderIntervalMinutes,
+      waterReminderAutoDismissSeconds: Number.isSafeInteger(settings.waterReminderAutoDismissSeconds) && settings.waterReminderAutoDismissSeconds >= 10 && settings.waterReminderAutoDismissSeconds <= 120 ? settings.waterReminderAutoDismissSeconds : DEFAULT_GENERAL_SETTINGS.waterReminderAutoDismissSeconds,
     },
   };
 }

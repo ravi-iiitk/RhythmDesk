@@ -22,6 +22,8 @@ fun ScheduleEditor(store: ScheduleStore, allowPhoneStart: Boolean, onChanged: ()
     var showEditor by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<ScheduleDefinition?>(null) }
     var previewing by remember { mutableStateOf<ScheduleDefinition?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val protectionAvailable = context.getSharedPreferences("phone_protection", android.content.Context.MODE_PRIVATE).getBoolean("strict_breaks", false) && android.provider.Settings.canDrawOverlays(context)
     fun refresh() { schedules = store.load(); onChanged() }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Create a routine for sitting, standing and breaks.", style = MaterialTheme.typography.bodyMedium, color = SoftText)
@@ -34,7 +36,8 @@ fun ScheduleEditor(store: ScheduleStore, allowPhoneStart: Boolean, onChanged: ()
                 Text(schedule.name, style = MaterialTheme.typography.titleMedium)
                 Text("${schedule.start} – ${schedule.end}${if (schedule.end < schedule.start) " (next day)" else ""} · ${if (schedule.enabled) "Enabled" else "Disabled"}")
                 Text(if (schedule.days.isEmpty()) "No active days" else schedule.days.sorted().joinToString { listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")[it] })
-                if (schedule.mode == ScheduleMode.FLOW_BASED) TextButton(enabled = allowPhoneStart, onClick = { previewing = schedule }) { Text("Preview flow") }
+                if (ScheduleCatalog.needsProtection(schedule) && !protectionAvailable) Text("Enable strict overlays in Device mode before this schedule can run.", color = SoftText, style = MaterialTheme.typography.bodySmall)
+                if (schedule.steps.isNotEmpty()) TextButton(enabled = allowPhoneStart && (protectionAvailable || !ScheduleCatalog.needsProtection(schedule)), onClick = { previewing = schedule }) { Text("Start now") }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { editing = schedule; showEditor = true }) { Text("Edit") }
                     OutlinedButton(onClick = { store.upsert(schedule.copy(enabled = !schedule.enabled)); refresh() }) { Text(if (schedule.enabled) "Disable" else "Enable") }
@@ -75,6 +78,12 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
     var days by remember { mutableStateOf(original?.days ?: (0..6).toSet()) }
     var steps by remember { mutableStateOf(original?.steps ?: defaultSchedule("Starter", LocalTime.of(9, 0), LocalTime.of(17, 0), (0..6).toSet()).steps) }
     val starter = remember { original ?: defaultSchedule("Starter", LocalTime.of(9, 0), LocalTime.of(17, 0), (0..6).toSet()) }
+    var mode by remember { mutableStateOf(starter.mode) }
+    var sitMinutes by remember { mutableIntStateOf(starter.sitMinutes) }
+    var standMinutes by remember { mutableIntStateOf(starter.standMinutes) }
+    var upSeconds by remember { mutableIntStateOf(starter.sitToStandSeconds) }
+    var downSeconds by remember { mutableIntStateOf(starter.standToSitSeconds) }
+    var focusSessions by remember { mutableStateOf(starter.focusSessions) }
     var shortBreak by remember { mutableStateOf(starter.shortBreak) }
     var longBreak by remember { mutableStateOf(starter.longBreak) }
     var megaBreak by remember { mutableStateOf(starter.megaBreak) }
@@ -89,10 +98,12 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
     var autoStart by remember { mutableStateOf(starter.autoStartNext) }
     var megaName by remember { mutableStateOf(starter.megaName) }
     var invalidDurations by remember { mutableStateOf(emptySet<String>()) }
+    var invalidColors by remember { mutableStateOf(emptySet<String>()) }
+    var invalidFocusNames by remember { mutableStateOf(emptySet<String>()) }
     var error by remember { mutableStateOf<String?>(null) }
     var advanced by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
-    val dirty = name != (original?.name ?: "") || start != (original?.start?.toString() ?: "09:00") || end != (original?.end?.toString() ?: "17:00") || days != (original?.days ?: (0..6).toSet()) || steps != starter.steps || shortBreak != starter.shortBreak || longBreak != starter.longBreak || megaBreak != starter.megaBreak || strictActivities != starter.strictActivities || disableActivitySkip != starter.disableActivitySkip || allowTransitionPostpone != starter.allowTransitionPostpone || transitionLimit != starter.transitionMaxPostpones || transitionDurations != starter.transitionPostponeMinutes || gapMinutes != starter.minimumBreakGapMinutes || countTransitions != starter.transitionsCountAsWork || countShortBreaks != starter.shortBreaksCountAsWork || autoStart != starter.autoStartNext || megaName != starter.megaName || invalidDurations.isNotEmpty()
+    val dirty = focusSessions != starter.focusSessions || mode != starter.mode || sitMinutes != starter.sitMinutes || standMinutes != starter.standMinutes || upSeconds != starter.sitToStandSeconds || downSeconds != starter.standToSitSeconds || name != (original?.name ?: "") || start != (original?.start?.toString() ?: "09:00") || end != (original?.end?.toString() ?: "17:00") || days != (original?.days ?: (0..6).toSet()) || steps != starter.steps || shortBreak != starter.shortBreak || longBreak != starter.longBreak || megaBreak != starter.megaBreak || strictActivities != starter.strictActivities || disableActivitySkip != starter.disableActivitySkip || allowTransitionPostpone != starter.allowTransitionPostpone || transitionLimit != starter.transitionMaxPostpones || transitionDurations != starter.transitionPostponeMinutes || gapMinutes != starter.minimumBreakGapMinutes || countTransitions != starter.transitionsCountAsWork || countShortBreaks != starter.shortBreaksCountAsWork || autoStart != starter.autoStartNext || megaName != starter.megaName || invalidDurations.isNotEmpty()
     fun requestClose() { if (dirty) confirmDiscard = true else onDismiss() }
     if (confirmDiscard) AlertDialog(onDismissRequest = { confirmDiscard = false }, title = { Text("Discard changes?") }, text = { Text("Your schedule changes haven't been saved.") }, confirmButton = { TextButton(onClick = onDismiss) { Text("Discard") } }, dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep editing") } })
     Dialog(onDismissRequest = { requestClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -108,7 +119,12 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
             TimePickerField("End time", end) { end = it }
             Text("Active days")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) { (0..6).forEach { day -> FilterChip(selected = day in days, onClick = { days = if (day in days) days - day else days + day }, label = { Text(listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")[day]) }) } }
-            if (original == null || original.mode == ScheduleMode.FLOW_BASED) {
+            Text("Schedule mode", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = mode == ScheduleMode.FLOW_BASED, onClick = { mode = ScheduleMode.FLOW_BASED }, label = { Text("Flow based") })
+                FilterChip(selected = mode == ScheduleMode.RULE_BASED, onClick = { mode = ScheduleMode.RULE_BASED }, label = { Text("Rule based") })
+            }
+            if (mode == ScheduleMode.FLOW_BASED) {
                 Text("Flow steps", style = MaterialTheme.typography.titleMedium)
                 steps.forEachIndexed { index, step -> key(step.id) {
                     Card(Modifier.fillMaxWidth()) {
@@ -119,6 +135,18 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
                             }
                             if (expanded) {
                             OutlinedTextField(step.label, { text -> steps = steps.toMutableList().also { it[index] = step.copy(label = text) } }, label = { Text("Label (optional)") }, singleLine = true)
+                            if (step.kind == ActivityKind.CUSTOM) {
+                                SettingSwitch("Show activity overlay", step.showOverlay) { checked -> steps = steps.toMutableList().also { it[index] = step.copy(showOverlay = checked) } }
+                                SettingSwitch("Strict activity overlay", step.strict, step.showOverlay) { checked -> steps = steps.toMutableList().also { it[index] = step.copy(strict = checked) } }
+                                SettingSwitch("Allow pause on overlay", step.allowPause, step.showOverlay && !step.strict) { checked -> steps = steps.toMutableList().also { it[index] = step.copy(allowPause = checked) } }
+                                SettingSwitch("Count as work", step.countsAsWork) { checked -> steps = steps.toMutableList().also { it[index] = step.copy(countsAsWork = checked) } }
+                                OutlinedTextField(step.message, { text -> steps = steps.toMutableList().also { it[index] = step.copy(message = text) } }, enabled = step.showOverlay, modifier = Modifier.fillMaxWidth(), label = { Text("Overlay message (optional)") })
+                                OutlinedTextField(step.color, { text ->
+                                    invalidColors = if (text.isEmpty() || text.matches(Regex("#[0-9a-fA-F]{6}"))) invalidColors - step.id else invalidColors + step.id
+                                    steps = steps.toMutableList().also { it[index] = step.copy(color = text) }
+                                }, enabled = step.showOverlay, modifier = Modifier.fillMaxWidth(), label = { Text("Color, e.g. #3B82F6") }, isError = step.id in invalidColors, singleLine = true)
+                                if (step.id in invalidColors) Text("Use a six-digit color such as #3B82F6, or leave it empty.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            }
                             var minutesText by remember(step.id) { mutableStateOf((step.durationSeconds / 60).toString()) }
                             var secondsText by remember(step.id) { mutableStateOf((step.durationSeconds % 60).toString()) }
                             fun updateDuration(minutes: String, seconds: String) {
@@ -136,7 +164,7 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
                             Row {
                                 TextButton(enabled = index > 0, onClick = { steps = steps.toMutableList().also { val item = it.removeAt(index); it.add(index - 1, item) } }) { Text("Up") }
                                 TextButton(enabled = index < steps.lastIndex, onClick = { steps = steps.toMutableList().also { val item = it.removeAt(index); it.add(index + 1, item) } }) { Text("Down") }
-                                TextButton(enabled = steps.size > 1, onClick = { steps = steps.filterIndexed { i, _ -> i != index }; invalidDurations = invalidDurations - step.id }) { Text("Remove") }
+                                TextButton(enabled = steps.size > 1, onClick = { steps = steps.filterIndexed { i, _ -> i != index }; invalidDurations = invalidDurations - step.id; invalidColors = invalidColors - step.id }) { Text("Remove") }
                             }
                             }
                         }
@@ -146,11 +174,17 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
                 listOf(listOf(ActivityKind.SIT, ActivityKind.STAND, ActivityKind.SHORT_BREAK), listOf(ActivityKind.SIT_TO_STAND, ActivityKind.STAND_TO_SIT, ActivityKind.CUSTOM)).forEach { group ->
                     Row { group.forEach { kind -> TextButton(onClick = { steps = steps + ActivityDefinition(UUID.randomUUID().toString(), kind, 60) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(2.dp)) { Text(when (kind) { ActivityKind.SIT -> "Sit"; ActivityKind.STAND -> "Stand"; ActivityKind.SHORT_BREAK -> "Break"; ActivityKind.SIT_TO_STAND -> "Stand up"; ActivityKind.STAND_TO_SIT -> "Sit down"; ActivityKind.CUSTOM -> "Custom" }) } } }
                 }
-            } else Text("Rule-based settings are preserved; editing them is not available yet.")
+            } else {
+                Text("Alternate sitting and standing; breaks interrupt the cycle based on accumulated work.", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                NumberAdjuster("Sit duration (minutes)", sitMinutes, 1, true) { sitMinutes = it.coerceAtMost(1440) }
+                NumberAdjuster("Stand duration (minutes)", standMinutes, 1, true) { standMinutes = it.coerceAtMost(1440) }
+                NumberAdjuster("Stand up transition (seconds)", upSeconds, 1, true, 5) { upSeconds = it.coerceAtMost(3600) }
+                NumberAdjuster("Sit down transition (seconds)", downSeconds, 1, true, 5) { downSeconds = it.coerceAtMost(3600) }
+            }
             OutlinedButton(onClick = { advanced = !advanced }, modifier = Modifier.fillMaxWidth()) { Text(if (advanced) "Hide break & activity settings" else "Break & activity settings") }
             if (advanced) {
             BreakSettings("Flow / short break", shortBreak) { shortBreak = it }
-            Text("Flow breaks are defined by the steps above; the Enabled switch controls short-break rules.", style = MaterialTheme.typography.bodySmall)
+            Text(if (mode == ScheduleMode.FLOW_BASED) "Flow breaks are defined by the steps above; the Enabled switch controls short-break rules." else "Short breaks trigger after the configured work interval.", style = MaterialTheme.typography.bodySmall)
             BreakSettings("Long break", longBreak) { longBreak = it }
             BreakSettings("Mega break", megaBreak) { megaBreak = it }
             OutlinedTextField(megaName, { megaName = it }, enabled = megaBreak.enabled, label = { Text("Mega break name") }, singleLine = true)
@@ -164,6 +198,23 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
             SettingSwitch("Count transitions toward work", countTransitions) { countTransitions = it }
             SettingSwitch("Count short breaks toward work", countShortBreaks) { countShortBreaks = it }
             SettingSwitch("Auto-start next activity", autoStart) { autoStart = it }
+            Text("Scheduled Focus", style = MaterialTheme.typography.titleMedium)
+            Text("Focus runs on this phone while this schedule is active. Important Time releases the overlay while posture reminders continue.", style = MaterialTheme.typography.bodySmall, color = SoftText)
+            focusSessions.forEachIndexed { index, focus -> key(focus.id) {
+                Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    var focusName by remember(focus.id) { mutableStateOf(focus.name) }
+                    OutlinedTextField(focusName, { text -> focusName = text; invalidFocusNames = if (text.isBlank()) invalidFocusNames + focus.id else invalidFocusNames - focus.id; if (text.isNotBlank()) focusSessions = focusSessions.toMutableList().also { it[index] = focus.copy(name = text) } }, label = { Text("Focus name") }, singleLine = true, isError = focus.id in invalidFocusNames, modifier = Modifier.fillMaxWidth())
+                    TimePickerField("Focus start", focus.start.toString()) { text -> val time = runCatching { LocalTime.parse(text) }.getOrNull(); if (time != null && time != focus.end) { focusSessions = focusSessions.toMutableList().also { it[index] = focus.copy(start = time) }; error = null } else error = "Focus start and end must be different." }
+                    TimePickerField("Focus end", focus.end.toString()) { text -> val time = runCatching { LocalTime.parse(text) }.getOrNull(); if (time != null && time != focus.start) { focusSessions = focusSessions.toMutableList().also { it[index] = focus.copy(end = time) }; error = null } else error = "Focus start and end must be different." }
+                    SettingSwitch("Strict Focus", focus.strict) { checked -> focusSessions = focusSessions.toMutableList().also { it[index] = focus.copy(strict = checked) } }
+                    Text(if (focus.strict) "Strict Focus keeps the overlay until it ends." else "Semi-strict Focus permits configured break skips and postponements.", style = MaterialTheme.typography.bodySmall, color = SoftText)
+                    SettingSwitch("Enabled", focus.enabled) { checked -> focusSessions = focusSessions.toMutableList().also { it[index] = focus.copy(enabled = checked) } }
+                    Text("Days (none selected means every day)", style = MaterialTheme.typography.bodySmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) { (0..6).forEach { day -> FilterChip(selected = day in focus.days, onClick = { focusSessions = focusSessions.toMutableList().also { it[index] = focus.copy(days = if (day in focus.days) focus.days - day else focus.days + day, dates = emptySet()) } }, label = { Text(listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")[day]) }) } }
+                    TextButton(onClick = { focusSessions = focusSessions.filterIndexed { i, _ -> i != index }; invalidFocusNames = invalidFocusNames - focus.id }) { Text("Remove Focus") }
+                } }
+            } }
+            OutlinedButton(onClick = { focusSessions = focusSessions + DisciplineRule(UUID.randomUUID().toString(), "Focus", LocalTime.of(9, 0), LocalTime.of(10, 0), true) }) { Text("Add Focus session") }
             }
             Text("Automatic starts and strict overlays are experimental and need phone testing.", style = MaterialTheme.typography.bodySmall, color = SoftText)
         }
@@ -175,12 +226,14 @@ private fun ScheduleEditorDialog(original: ScheduleDefinition?, onDismiss: () ->
         when {
             name.isBlank() || name.trim().length > 120 -> error = "Enter a name of up to 120 characters."
             days.isEmpty() -> error = "Select at least one active day."
-            invalidDurations.isNotEmpty() -> error = "Check the highlighted duration in your flow steps."
+            mode == ScheduleMode.FLOW_BASED && invalidDurations.isNotEmpty() -> error = "Check the highlighted duration in your flow steps."
+            mode == ScheduleMode.FLOW_BASED && invalidColors.isNotEmpty() -> error = "Check the highlighted custom activity color."
+            invalidFocusNames.isNotEmpty() -> error = "Enter a name for each Focus session."
             megaBreak.enabled && megaName.isBlank() -> error = "Enter a name for the mega break."
             allowTransitionPostpone && transitionDurations.isEmpty() -> error = "Select at least one transition postponement duration."
             startTime == null || endTime == null -> error = "Enter times like 09:00 and 17:00."
             startTime == endTime -> error = "Start and end must be different."
-            else -> onSave((original ?: defaultSchedule(name.trim(), startTime, endTime, days)).copy(name = name.trim(), start = startTime, end = endTime, days = days, steps = steps, shortBreak = shortBreak, longBreak = longBreak, megaBreak = megaBreak, megaName = megaName.trim(), minimumBreakGapMinutes = gapMinutes, transitionsCountAsWork = countTransitions, shortBreaksCountAsWork = countShortBreaks, strictActivities = strictActivities, disableActivitySkip = disableActivitySkip, allowTransitionPostpone = allowTransitionPostpone, transitionMaxPostpones = transitionLimit, transitionPostponeMinutes = transitionDurations, autoStartNext = autoStart))
+            else -> onSave((original ?: defaultSchedule(name.trim(), startTime, endTime, days)).copy(name = name.trim(), start = startTime, end = endTime, days = days, mode = mode, steps = if (mode == ScheduleMode.RULE_BASED) RuleBasedSchedule.workCycle(sitMinutes, standMinutes, upSeconds, downSeconds) else steps, sitMinutes = sitMinutes, standMinutes = standMinutes, sitToStandSeconds = upSeconds, standToSitSeconds = downSeconds, shortBreak = shortBreak, longBreak = longBreak, megaBreak = megaBreak, megaName = megaName.trim(), minimumBreakGapMinutes = gapMinutes, transitionsCountAsWork = countTransitions, shortBreaksCountAsWork = countShortBreaks, strictActivities = strictActivities, disableActivitySkip = disableActivitySkip, allowTransitionPostpone = allowTransitionPostpone, transitionMaxPostpones = transitionLimit, transitionPostponeMinutes = transitionDurations, autoStartNext = autoStart, focusSessions = focusSessions))
         }
     }, modifier = Modifier.fillMaxWidth().height(50.dp)) { Text("Save schedule") }
         }

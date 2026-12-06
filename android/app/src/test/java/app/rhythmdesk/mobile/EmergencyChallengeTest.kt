@@ -23,4 +23,14 @@ class EmergencyChallengeTest {
         assertFalse(challenge.submit(challenge.questions[0].answer, EmergencyChallenge.TIME_LIMIT_MS))
         assertNull(challenge.current(EmergencyChallenge.TIME_LIMIT_MS))
     }
+    @Test fun freshChallengesHaveUniqueCorrectQuestionsAcrossManySeeds() {
+        for (seed in 0L until 300L) {
+            val first = EmergencyChallenge.create(0, random = java.util.Random(seed))
+            val seen = first.questions.map { it.prompt }.toSet()
+            val next = EmergencyChallenge.create(EmergencyChallenge.TIME_LIMIT_MS, seen, java.util.Random(seed))
+            assertEquals(20, next.questions.map { it.prompt }.toSet().size)
+            assertTrue(next.questions.none { it.prompt in seen })
+            next.questions.forEach { assertEquals(evaluate(it.prompt), it.answer) }
+        }
+    }
 }

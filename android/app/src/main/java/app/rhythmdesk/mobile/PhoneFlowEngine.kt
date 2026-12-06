@@ -24,6 +24,8 @@ data class PhoneFlowState(
     val transitionPostpones: Int = 0,
     val manualRest: PhoneManualRest? = null,
     val completedBreaks: PhoneCompletedBreaks? = null,
+    val followedLaptopBreak: String? = null,
+    val waitingForNext: Boolean = false,
 ) {
     init {
         require(index in schedule.steps.indices && remainingMs >= 0 && shortSkips >= 0 && shortPostpones >= 0 && transitionPostpones >= 0)
@@ -57,16 +59,16 @@ object PhoneFlowEngine {
     fun remaining(state: PhoneFlowState, now: Long): Long = state.deadlineMs?.let { (it - minOf(now, state.holdSince ?: now)).coerceAtLeast(0) } ?: state.remainingMs
     fun pause(state: PhoneFlowState, now: Long, zone: ZoneId): PhoneFlowState {
         val current = advance(state, now, zone)
-        return current.copy(remainingMs = remaining(current, now), deadlineMs = null)
+        return current.copy(remainingMs = remaining(current, now), deadlineMs = null, waitingForNext = false)
     }
     fun resume(state: PhoneFlowState, now: Long, zone: ZoneId): PhoneFlowState {
         val current = advance(state, now, zone)
-        return if (!current.paused) current else current.copy(deadlineMs = Math.addExact(now, current.remainingMs))
+        return if (!current.paused) current else current.copy(deadlineMs = Math.addExact(now, current.remainingMs), waitingForNext = false)
     }
     fun restart(state: PhoneFlowState, now: Long, zone: ZoneId): PhoneFlowState {
         val current = advance(state, now, zone)
         val remaining = duration(current.current)
-        return current.copy(remainingMs = remaining, deadlineMs = Math.addExact(now, remaining))
+        return current.copy(remainingMs = remaining, deadlineMs = Math.addExact(now, remaining), waitingForNext = false)
     }
     fun advance(state: PhoneFlowState, now: Long, zone: ZoneId, suppressFlowShort: Boolean = false): PhoneFlowState {
         val current = resetDay(state, now, zone)
@@ -84,7 +86,7 @@ object PhoneFlowEngine {
         }
         if (!current.schedule.autoStartNext) {
             index = nextIndex(index)
-            return current.copy(index = index, remainingMs = duration(current.schedule.steps[index]), deadlineMs = null)
+            return current.copy(index = index, remainingMs = duration(current.schedule.steps[index]), deadlineMs = null, waitingForNext = true)
         }
         val cycle = activeIndices.sumOf { duration(current.schedule.steps[it]) }
         if (now - deadline >= cycle) deadline += ((now - deadline) / cycle) * cycle
@@ -104,6 +106,6 @@ object PhoneFlowEngine {
         } else if (current.schedule.disableActivitySkip) return PhoneFlowResult.Denied(current, "Activity skip is disabled for this schedule.")
         val index = (current.index + 1) % current.schedule.steps.size
         val nextDuration = duration(current.schedule.steps[index])
-        return PhoneFlowResult.Applied(current.copy(index = index, remainingMs = nextDuration, deadlineMs = if (current.schedule.autoStartNext && !current.paused) Math.addExact(now, nextDuration) else null, shortSkips = current.shortSkips + if (isBreak) 1 else 0))
+        return PhoneFlowResult.Applied(current.copy(index = index, remainingMs = nextDuration, deadlineMs = if (current.schedule.autoStartNext && !current.paused) Math.addExact(now, nextDuration) else null, waitingForNext = !current.schedule.autoStartNext && (!current.paused || current.waitingForNext), shortSkips = current.shortSkips + if (isBreak) 1 else 0))
     }
 }

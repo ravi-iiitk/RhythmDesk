@@ -105,7 +105,7 @@ class StrictBreakOverlay(private val service: PreviewTimerService) {
             val rest = current.manualRest
             if (rest != null) {
                 val seconds = ((rest.endAt - System.currentTimeMillis()).coerceAtLeast(0) + 999) / 1000
-                content.addView(label("REST", 16f).apply { setTextColor(mint); setTypeface(null, Typeface.BOLD) })
+                content.addView(label(rest.name, 20f).apply { setTextColor(mint); setTypeface(null, Typeface.BOLD) })
                 content.addView(label(String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60), 46f).apply { setTypeface(null, Typeface.BOLD) })
                 content.addView(label("Take this time to rest", 18f))
                 content.addView(label("Strict rest · emergency access is available below", 14f).apply { setTextColor(muted) })

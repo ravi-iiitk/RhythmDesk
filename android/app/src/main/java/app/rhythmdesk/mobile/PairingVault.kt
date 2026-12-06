@@ -15,7 +15,9 @@ import javax.crypto.spec.GCMParameterSpec
 data class LaptopPairing(val host: String, val port: Int, val deviceId: String, val secret: ByteArray, val certificateFingerprint: ByteArray)
 
 class PairingVault(context: Context) {
+    private val appContext = context.applicationContext
     private val preferences = context.applicationContext.getSharedPreferences("paired_laptop", Context.MODE_PRIVATE)
+    private val discipline = LaptopDisciplineStore(context)
     private val alias = "rhythmdesk-pairing-v1"
 
     private fun key(create: Boolean): SecretKey? {
@@ -38,6 +40,8 @@ class PairingVault(context: Context) {
         val ciphertext = cipher.doFinal(json.toByteArray(Charsets.UTF_8))
         check(preferences.edit().putString("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putString("data", Base64.encodeToString(ciphertext, Base64.NO_WRAP)).commit()) { "Could not save paired laptop." }
+        discipline.save(null)
+        LaptopImportantTime.clearSaved(appContext)
     }
     fun load(): LaptopPairing? {
         val data = preferences.getString("data", null) ?: return null
@@ -49,5 +53,5 @@ class PairingVault(context: Context) {
         PinnedLaptopClient(pairing.host, pairing.port, pairing.deviceId, pairing.secret, pairing.certificateFingerprint)
         return pairing
     }
-    fun clear() { check(preferences.edit().clear().commit()) { "Could not remove paired laptop." } }
+    fun clear() { check(preferences.edit().clear().commit()) { "Could not remove paired laptop." }; discipline.save(null); LaptopImportantTime.clearSaved(appContext) }
 }

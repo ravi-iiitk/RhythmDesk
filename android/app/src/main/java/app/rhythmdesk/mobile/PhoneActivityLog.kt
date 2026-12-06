@@ -15,20 +15,27 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 internal data class PhoneLogEntry(val time: Long, val category: String, val text: String, val schedule: String)
+internal fun retainedPhoneEvents(entries: List<PhoneLogEntry>, now: Long, days: Int): List<PhoneLogEntry> {
+    require(days in 7..365)
+    val cutoff = now - days.toLong() * 24 * 60 * 60 * 1000
+    return entries.filter { it.time >= cutoff }.take(1000)
+}
 /** Local, bounded journal of observed phone events. It does not fabricate missed events while the phone was off. */
-class PhoneActivityLog(context: Context) {
+class PhoneActivityLog(private val context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("phone_activity_log", Context.MODE_PRIVATE)
-    @Synchronized fun record(category: String, text: String, schedule: String, at: Long = System.currentTimeMillis()) {
-        val old = runCatching { JSONArray(prefs.getString("events", "[]")) }.getOrDefault(JSONArray())
+    fun record(category: String, text: String, schedule: String, at: Long = System.currentTimeMillis()) = synchronized(lock) {
+        val old = read(at)
         val result = JSONArray().put(JSONObject().put("time", at).put("category", category).put("text", text).put("schedule", schedule))
-        for (i in 0 until minOf(old.length(), 999)) result.put(old.getJSONObject(i))
+        old.take(999).forEach { result.put(JSONObject().put("time", it.time).put("category", it.category).put("text", it.text).put("schedule", it.schedule)) }
         prefs.edit().putString("events", result.toString()).apply()
     }
-    @Synchronized fun clear() { prefs.edit().remove("events").apply() }
-    internal fun read(): List<PhoneLogEntry> = runCatching {
+    fun clear() = synchronized(lock) { prefs.edit().remove("events").apply() }
+    internal fun read(now: Long = System.currentTimeMillis()): List<PhoneLogEntry> = runCatching {
         val array = JSONArray(prefs.getString("events", "[]"))
-        (0 until array.length()).map { array.getJSONObject(it).let { row -> PhoneLogEntry(row.getLong("time"), row.getString("category"), row.getString("text"), row.getString("schedule")) } }
+        val entries = (0 until array.length()).map { array.getJSONObject(it).let { row -> PhoneLogEntry(row.getLong("time"), row.getString("category"), row.getString("text"), row.getString("schedule")) } }
+        retainedPhoneEvents(entries, now, PhoneSettings(context).logRetentionDays())
     }.getOrDefault(emptyList())
+    private companion object { val lock = Any() }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

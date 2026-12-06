@@ -14,12 +14,12 @@ object PhoneSessionCoordinator {
         while (cursor < now) {
             val nextDay = java.time.Instant.ofEpochMilli(cursor).atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
             val end = minOf(now, nextDay)
-            current = advanceSlice(current, end, zone)
+            current = advanceSlice(current, end, zone, now)
             cursor = end
         }
-        return advanceSlice(current, now, zone)
+        return advanceSlice(current, now, zone, now)
     }
-    private fun advanceSlice(state: PhoneFlowState, now: Long, zone: ZoneId): PhoneFlowState {
+    private fun advanceSlice(state: PhoneFlowState, now: Long, zone: ZoneId, recoveryNow: Long): PhoneFlowState {
         var current = PhoneFlowEngine.resetDay(state, now, zone)
         val rest = current.manualRest
         if (rest != null && now >= rest.endAt) {
@@ -49,12 +49,17 @@ object PhoneSessionCoordinator {
         }
         val from = minOf(current.lastAccountingAt ?: now, now)
         current = PhoneFlowEngine.advance(current, from, zone)
-        current = advanceFlowWithSpacing(current, from, now, zone)
+        val advanced = advanceFlowWithSpacing(current, from, now, zone)
+        current = advanced.state
         val isWork = !current.paused && (current.current.kind == ActivityKind.SIT || current.current.kind == ActivityKind.STAND)
-        val periodic = PeriodicBreakController.beginDue(current.periodic, current.schedule, now, isWork)
+        // A break discovered during recovery starts now, but the interrupted work
+        // is frozen at the time it first became due. Do not assume an unseen
+        // strict break was completed while the service was absent.
+        val periodic = PeriodicBreakController.beginDue(current.periodic, current.schedule, advanced.until, isWork)
         if (periodic.active != null) {
             val resume = !current.paused
-            current = PhoneFlowEngine.pause(current, now, zone).copy(periodic = periodic, pendingShort = null, resumeAfterBreak = resume)
+            val started = periodic.copy(endAt = Math.addExact(recoveryNow, current.schedule.breakFor(periodic.active).durationMinutes * 60_000L))
+            current = PhoneFlowEngine.pause(current, advanced.until, zone).copy(periodic = started, pendingShort = null, resumeAfterBreak = resume, lastAccountingAt = recoveryNow)
         } else if (current.pendingShort?.let { current.periodic.pending == null && isWork && now >= it.until } == true) {
             val lastBig = maxOf(current.periodic.progress.lastLongMs, current.periodic.progress.lastMegaMs)
             val gap = current.schedule.minimumBreakGapMinutes * 60_000L
@@ -70,7 +75,8 @@ object PhoneSessionCoordinator {
     }
 
     /** Apply spacing at each activity boundary, including boundaries crossed while the app slept. */
-    private fun advanceFlowWithSpacing(state: PhoneFlowState, from: Long, now: Long, zone: ZoneId): PhoneFlowState {
+    private data class FlowAdvance(val state: PhoneFlowState, val until: Long)
+    private fun advanceFlowWithSpacing(state: PhoneFlowState, from: Long, now: Long, zone: ZoneId): FlowAdvance {
         var current = state
         var cursor = from
         fun recordStats(result: FlowWorkAccounting.Result, start: Long, end: Long) {
@@ -105,11 +111,26 @@ object PhoneSessionCoordinator {
             val longDue = schedule.longBreak.enabled && progress.workMs - progress.lastLongMs >= schedule.longBreak.intervalMinutes * 60_000L
             val megaDue = schedule.megaBreak.enabled && progress.workMs - progress.lastMegaMs >= schedule.megaBreak.intervalMinutes * 60_000L
             val suppress = inGap || longDue || megaDue
-            // Once a higher break is due, it remains due until the coordinator starts it.
-            // Fast-forward whole cycles without inserting short breaks during a long sleep.
-            if ((longDue || megaDue) && current.current.kind != ActivityKind.SHORT_BREAK) {
-                accountUntil(now, true)
-                break
+            val workPhase = current.current.kind == ActivityKind.SIT || current.current.kind == ActivityKind.STAND
+            if (workPhase) {
+                // Within a work step the accounted work and pending deadline are
+                // monotonic. Find the first millisecond at which a periodic break
+                // is eligible, without iterating through every second of sleep.
+                val end = minOf(now, deadline - 1)
+                fun dueAt(at: Long): Boolean {
+                    val simulated = current.periodic.copy(progress = progress.copy(workMs = Math.addExact(progress.workMs, at - cursor)))
+                    return PeriodicBreakController.beginDue(simulated, schedule, at, true).active != null
+                }
+                if (end >= cursor && dueAt(end)) {
+                    var low = cursor
+                    var high = end
+                    while (low < high) {
+                        val middle = low + (high - low) / 2
+                        if (dueAt(middle)) high = middle else low = middle + 1
+                    }
+                    accountUntil(low, suppress)
+                    return FlowAdvance(current.copy(lastAccountingAt = low), low)
+                }
             }
             // If no policy can become active in this interval, use the engine's cycle jump.
             if (!suppress) {
@@ -117,7 +138,8 @@ object PhoneSessionCoordinator {
                 val endWork = Math.addExact(progress.workMs, projected.workMs)
                 val reachesLong = schedule.longBreak.enabled && endWork - progress.lastLongMs >= schedule.longBreak.intervalMinutes * 60_000L
                 val reachesMega = schedule.megaBreak.enabled && endWork - progress.lastMegaMs >= schedule.megaBreak.intervalMinutes * 60_000L
-                if (!reachesLong && !reachesMega) {
+                val reachesShort = schedule.mode == ScheduleMode.RULE_BASED && schedule.shortBreak.enabled && endWork - progress.lastShortMs >= schedule.shortBreak.intervalMinutes * 60_000L
+                if (!reachesLong && !reachesMega && !reachesShort) {
                     accountUntil(now, false)
                     break
                 }
@@ -139,7 +161,7 @@ object PhoneSessionCoordinator {
                 current = PhoneFlowEngine.advance(current, boundary, zone, blockShort)
             }
         }
-        return current.copy(lastAccountingAt = now)
+        return FlowAdvance(current.copy(lastAccountingAt = now), now)
     }
     fun resumeFlowAfterBreak(state: PhoneFlowState, periodic: PeriodicBreakState, now: Long, zone: ZoneId): PhoneFlowState {
         val current = state.copy(periodic = periodic, lastAccountingAt = now)

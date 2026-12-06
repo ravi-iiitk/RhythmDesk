@@ -32,10 +32,10 @@ class ScheduleReconciliationTest {
         assertEquals(ScheduleTransition.Start("laptop:work"), ScheduleReconciliation.decide(listOf(schedule("laptop:work")), preview, true, now, zone, DeviceMode.BOTH))
         assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(emptyList(), preview, true, now, zone, DeviceMode.BOTH))
     }
-    @Test fun ruleBasedSchedulesAreNotStartedByFlowOnlyEngine() {
-        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(listOf(schedule("work").copy(mode = ScheduleMode.RULE_BASED)), null, true, now, zone))
+    @Test fun ruleBasedSchedulesCanStartAutomatically() {
+        assertEquals(ScheduleTransition.Start("work"), ScheduleReconciliation.decide(listOf(schedule("work").copy(mode = ScheduleMode.RULE_BASED)), null, true, now, zone))
         val higher = schedule("rule", 10).copy(mode = ScheduleMode.RULE_BASED)
-        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(listOf(schedule("flow"), higher), null, true, now, zone))
+        assertEquals(ScheduleTransition.Start("rule"), ScheduleReconciliation.decide(listOf(schedule("flow"), higher), null, true, now, zone))
     }
     @Test fun remoteOnlyDoesNotStartOrStopPhoneRuns() {
         val schedules = listOf(schedule("work"))
@@ -50,5 +50,23 @@ class ScheduleReconciliationTest {
         assertTrue(reconciliationProtected(active, true))
         val pending = started.copy(periodic = PeriodicBreakState(pending = BreakKind.MEGA, pendingUntil = now + 60_000))
         assertTrue(reconciliationProtected(pending, true))
+    }
+    @Test fun activeLaptopOverridesDifferentManualScheduleOnlyInBothMode() {
+        val schedules = listOf(schedule("laptop:weekend"), schedule("laptop:resy"))
+        val run = CurrentRun("laptop:resy", RunOrigin.MANUAL)
+        val laptop = LaptopTimerSnapshot("weekend", "sit", 0, 50_000, false, now)
+        assertEquals(ScheduleTransition.Start("laptop:weekend"), ScheduleReconciliation.decide(schedules, run, true, now, zone, DeviceMode.BOTH, laptop))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, run, true, now, zone, DeviceMode.PHONE_ONLY, laptop))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, run, false, now, zone, DeviceMode.BOTH, laptop))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, run, true, now, zone, DeviceMode.BOTH, laptop, important = true))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, run, true, now + 26_000, zone, DeviceMode.BOTH, laptop))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, run, true, now, zone, DeviceMode.BOTH, laptop.copy(flowStale = true)))
+    }
+    @Test fun activeLaptopCanStartAnOutOfHoursScheduleAndCannotOverrideRest() {
+        val schedules = listOf(schedule("laptop:weekend").copy(start = LocalTime.of(12, 0)))
+        val laptop = LaptopTimerSnapshot("weekend", "stand", 0, 50_000, false, now)
+        assertEquals(ScheduleTransition.Start("laptop:weekend"), ScheduleReconciliation.decide(schedules, null, true, now, zone, DeviceMode.BOTH, laptop))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(schedules, CurrentRun("rest", RunOrigin.STANDALONE_REST), true, now, zone, DeviceMode.BOTH, laptop))
+        assertEquals(ScheduleTransition.Keep, ScheduleReconciliation.decide(emptyList(), CurrentRun("manual", RunOrigin.MANUAL), true, now, zone, DeviceMode.BOTH, laptop))
     }
 }

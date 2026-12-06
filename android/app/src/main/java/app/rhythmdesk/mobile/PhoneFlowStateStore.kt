@@ -15,11 +15,13 @@ object PhoneFlowStateCodec {
         .put("schedule", JSONObject(ScheduleCodec.encode(listOf(state.schedule))))
         .put("index", state.index).put("remainingMs", state.remainingMs)
         .put("deadlineMs", state.deadlineMs ?: JSONObject.NULL)
+        .put("waitingForNext", state.waitingForNext)
         .put("usageDay", state.usageDay.toString()).put("shortSkips", state.shortSkips).put("origin", state.origin.name)
         .put("lastAccountingAt", state.lastAccountingAt ?: JSONObject.NULL).put("resumeAfterBreak", state.resumeAfterBreak)
         .put("holdSince", state.holdSince ?: JSONObject.NULL).put("holdOwners", org.json.JSONArray(state.holdOwners.sorted()))
         .put("completedBreaks", state.completedBreaks?.let { completedBreaksJson(it) } ?: JSONObject.NULL)
-        .put("manualRest", state.manualRest?.let { JSONObject().put("end", it.endAt).put("strict", it.strict) } ?: JSONObject.NULL)
+        .put("followedLaptopBreak", state.followedLaptopBreak ?: JSONObject.NULL)
+        .put("manualRest", state.manualRest?.let { JSONObject().put("end", it.endAt).put("strict", it.strict).put("name", it.name) } ?: JSONObject.NULL)
         .put("shortPostpones", state.shortPostpones).put("transitionPostpones", state.transitionPostpones)
         .put("pendingShort", state.pendingShort?.let { JSONObject().put("index", it.index).put("until", it.until) } ?: JSONObject.NULL)
         .put("shortReturn", state.shortReturn?.let { JSONObject().put("index", it.index).put("remaining", it.remainingMs) } ?: JSONObject.NULL)
@@ -47,7 +49,7 @@ object PhoneFlowStateCodec {
             if (!json.has("lastAccountingAt") || json.isNull("lastAccountingAt")) null else json.getLong("lastAccountingAt"), json.optBoolean("resumeAfterBreak", false),
             if (!json.has("holdSince") || json.isNull("holdSince")) null else json.getLong("holdSince"), owners, json.optInt("shortPostpones", 0),
             json.optJSONObject("pendingShort")?.let { PendingShortBreak(it.getInt("index"), it.getLong("until")) },
-            json.optJSONObject("shortReturn")?.let { ShortBreakReturn(it.getInt("index"), it.getLong("remaining")) }, json.optInt("transitionPostpones", 0), json.optJSONObject("manualRest")?.let { PhoneManualRest(it.getLong("end"), it.getBoolean("strict")) }, json.optJSONObject("completedBreaks")?.let { parseCompletedBreaks(it) })
+            json.optJSONObject("shortReturn")?.let { ShortBreakReturn(it.getInt("index"), it.getLong("remaining")) }, json.optInt("transitionPostpones", 0), json.optJSONObject("manualRest")?.let { PhoneManualRest(it.getLong("end"), it.getBoolean("strict"), it.optString("name", "Rest")) }, json.optJSONObject("completedBreaks")?.let { parseCompletedBreaks(it) }, if (json.isNull("followedLaptopBreak")) null else json.getString("followedLaptopBreak"), json.optBoolean("waitingForNext", false))
     }
 }
 

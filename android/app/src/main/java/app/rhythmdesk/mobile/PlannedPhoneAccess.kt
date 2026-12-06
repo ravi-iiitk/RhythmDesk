@@ -31,17 +31,25 @@ class PlannedPhoneAccess(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("phone_commitments", Context.MODE_PRIVATE)
     @Synchronized fun list(now: Long): List<PhoneCommitment> = prefs.getString("data", null)?.let(PhoneCommitmentCodec::decode)?.filter { it.end > now } ?: emptyList()
-    private fun ensureEditable(now: Long) {
+    internal fun ensureEditable(now: Long) {
         check(app.getSharedPreferences("manual_focus", Context.MODE_PRIVATE).getLong("endsAt", 0) <= now) { "Plan commitments before Focus starts." }
         val runtime = DisciplineRuntimeStore(app)
         check(!runtime.enabled() || DisciplineWindows.active(DisciplineStore(app).load(), now, ZoneId.systemDefault(), runtime.dismissed(now)) == null) { "Plan commitments before Discipline starts." }
         val flow = PhoneFlowStateStore(app).load()
+        val zone = ZoneId.systemDefault()
+        check(ScheduledFocusWindows.activePhone(flow?.schedule, now, zone, runtime.dismissed(now)) == null &&
+            ScheduledFocusWindows.active(LaptopConfiguration(app).load(), flow?.schedule?.id, now, zone, runtime.dismissed(now)) == null) { "Plan commitments before scheduled Focus starts." }
+        if (DeviceModeStore(app).load() == DeviceMode.BOTH) {
+            check(LaptopDisciplineStore(app).load(now) == null) { "Plan commitments before laptop Discipline starts." }
+            val laptop = LaptopImportantTime.status()
+            check(laptop == null || !laptop.connected || now - laptop.receivedAt > 25_000 || laptop.focus == null) { "Plan commitments before laptop Focus starts." }
+        }
         val strictBreak = when (flow?.periodic?.active) {
             BreakKind.LONG -> flow.schedule.longBreak.strict
             BreakKind.MEGA -> flow.schedule.megaBreak.strict
             else -> flow?.current?.kind == ActivityKind.SHORT_BREAK && flow.schedule.shortBreak.strict
         }
-        check(!strictBreak) { "Plan commitments before a strict break starts." }
+        check(!strictBreak && (flow == null || !PhoneProtectionPolicy.protected(flow, true))) { "Plan commitments before a strict activity starts." }
     }
     @Synchronized fun add(reason: PhoneCommitmentReason, start: Long, end: Long, now: Long, zone: ZoneId) {
         ensureEditable(now)

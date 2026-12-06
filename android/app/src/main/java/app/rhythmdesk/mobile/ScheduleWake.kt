@@ -26,8 +26,14 @@ class ScheduleWake(private val context: Context) {
         val scheduleNext = if (phoneEnabled && enabled()) ScheduleBoundaries.nextChange(LaptopConfiguration(app).timerSchedules(ScheduleStore(app).load()).map { it.schedule() }, now, zone) else null
         val discipline = DisciplineRuntimeStore(app)
         val disciplineNext = if (phoneEnabled && discipline.enabled()) DisciplineWindows.nextChange(DisciplineStore(app).load(), now, zone, discipline.dismissed(now)) else null
-        val timerNext = runCatching { PhoneWakeTimes.next(PhoneFlowStateStore(app).load(), now) }.getOrNull()
-        val next = listOfNotNull(scheduleNext, disciplineNext, timerNext).minOrNull() ?: return
+        val current = runCatching { PhoneFlowStateStore(app).load() }.getOrNull()
+        val timerNext = PhoneWakeTimes.next(current, now)
+        val focusNext = if (phoneEnabled && Settings.canDrawOverlays(app) && app.getSharedPreferences("phone_protection", Context.MODE_PRIVATE).getBoolean("strict_breaks", false)) ScheduledFocusWindows.nextChange(current?.schedule, LaptopConfiguration(app).load(), now, zone, discipline.dismissed(now)) else null
+        val manualFocusEnd = app.getSharedPreferences("manual_focus", Context.MODE_PRIVATE).getLong("endsAt", 0).takeIf { it > now }
+        // Check the laptop even when there is no phone timer or local schedule boundary.
+        val laptopPoll = if (enabled() && DeviceModeStore(app).load() == DeviceMode.BOTH) now + 60_000 else null
+        val laptopDisciplineEnd = if (phoneEnabled && DeviceModeStore(app).load() == DeviceMode.BOTH) LaptopDisciplineStore(app).load(now)?.endsAt else null
+        val next = listOfNotNull(scheduleNext, disciplineNext, timerNext, focusNext, manualFocusEnd, laptopPoll, laptopDisciplineEnd).minOrNull() ?: return
         try { alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending()) }
         catch (_: SecurityException) { /* Permission was revoked between checking and scheduling. */ }
     }
@@ -49,7 +55,10 @@ class ScheduleWakeReceiver : BroadcastReceiver() {
         val now = System.currentTimeMillis()
         val discipline = DisciplineRuntimeStore(context)
         val activeDiscipline = discipline.enabled() && DeviceModeStore(context).load().phoneEnabled && DisciplineWindows.active(DisciplineStore(context).load(), now, ZoneId.systemDefault(), discipline.dismissed(now)) != null
-        if ((focusUntil > now || activeDiscipline) && Settings.canDrawOverlays(context)) try {
+        val currentSchedule = runCatching { PhoneFlowStateStore(context).load()?.schedule }.getOrNull()
+        val scheduledFocus = DeviceModeStore(context).load().phoneEnabled && context.getSharedPreferences("phone_protection", Context.MODE_PRIVATE).getBoolean("strict_breaks", false) &&
+            (ScheduledFocusWindows.activePhone(currentSchedule, now, ZoneId.systemDefault(), discipline.dismissed(now)) != null || ScheduledFocusWindows.active(LaptopConfiguration(context).load(), currentSchedule?.id, now, ZoneId.systemDefault(), discipline.dismissed(now)) != null)
+        if ((focusUntil > now || activeDiscipline || scheduledFocus) && Settings.canDrawOverlays(context)) try {
             context.startForegroundService(Intent(context, FocusProtectionService::class.java))
         } catch (_: IllegalStateException) { }
           catch (_: SecurityException) { }
